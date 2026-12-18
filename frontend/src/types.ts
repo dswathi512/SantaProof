@@ -47,6 +47,7 @@ export interface Exchange {
   version: number;
   created_at: string;
   organizer_mode: OrganizerParticipationMode;
+  active_generation: number | null;
 }
 
 export interface Participant {

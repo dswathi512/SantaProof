@@ -67,6 +67,16 @@ class InMemoryAssignmentRepository(AssignmentRepository):
                     return a
             return None
 
+    def list_generations(self, exchange_id: str) -> tuple[int, ...]:
+        with self._lock:
+            return tuple(
+                sorted(
+                    gen
+                    for (ex, gen) in self._generations
+                    if ex == exchange_id
+                )
+            )
+
     # -- validation --------------------------------------------------------
 
     @staticmethod

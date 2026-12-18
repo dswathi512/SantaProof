@@ -6,7 +6,11 @@ import threading
 from dataclasses import replace
 
 from models import Exchange
-from repositories.errors import DuplicateError, NotFoundError
+from repositories.errors import (
+    DuplicateError,
+    NotFoundError,
+    VersionConflictError,
+)
 from repositories.interfaces import ExchangeRepository
 
 
@@ -34,14 +38,25 @@ class InMemoryExchangeRepository(ExchangeRepository):
             except KeyError:
                 raise NotFoundError(f"exchange not found: {exchange_id!r}") from None
 
-    def update(self, exchange: Exchange) -> None:
+    def update(
+        self, exchange: Exchange, *, expected_version: int | None = None
+    ) -> None:
         if not isinstance(exchange, Exchange):
             raise TypeError(
                 f"exchange must be an Exchange instance, got {type(exchange).__name__}"
             )
         with self._lock:
-            if exchange.exchange_id not in self._exchanges:
+            stored = self._exchanges.get(exchange.exchange_id)
+            if stored is None:
                 raise NotFoundError(f"exchange not found: {exchange.exchange_id!r}")
+            if (
+                expected_version is not None
+                and stored.version != expected_version
+            ):
+                raise VersionConflictError(
+                    f"exchange {exchange.exchange_id!r} version conflict: "
+                    f"expected {expected_version}, stored {stored.version}"
+                )
             self._exchanges[exchange.exchange_id] = exchange
 
     def list_by_organizer(self, organizer_id: str) -> tuple[Exchange, ...]:

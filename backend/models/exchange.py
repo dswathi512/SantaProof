@@ -34,6 +34,7 @@ class Exchange(DomainModel):
     version: int
     created_at: datetime
     organizer_mode: OrganizerParticipationMode = OrganizerParticipationMode.ORGANIZER_ONLY
+    active_generation: int | None = None
 
     def __post_init__(self) -> None:
         require_text(self.exchange_id, "exchange_id")
@@ -56,6 +57,8 @@ class Exchange(DomainModel):
                 OrganizerParticipationMode, self.organizer_mode, "organizer_mode"
             ),
         )
+        if self.active_generation is not None:
+            require_positive_int(self.active_generation, "active_generation")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Exchange:
@@ -72,4 +75,5 @@ class Exchange(DomainModel):
             organizer_mode=data.get(
                 "organizer_mode", OrganizerParticipationMode.ORGANIZER_ONLY
             ),
+            active_generation=data.get("active_generation"),
         )

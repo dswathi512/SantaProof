@@ -5,7 +5,13 @@ no AWS. In-memory implementations are isolated per instance for tests
 and local development.
 """
 
-from .errors import ConsistencyError, DuplicateError, NotFoundError, RepositoryError
+from .errors import (
+    ConsistencyError,
+    DuplicateError,
+    NotFoundError,
+    RepositoryError,
+    VersionConflictError,
+)
 from .interfaces import (
     AssignmentRepository,
     ExchangeRepository,
@@ -41,5 +47,6 @@ __all__ = [
     "RepositoryError",
     "RestrictionRepository",
     "UserRepository",
+    "VersionConflictError",
     "WishlistRepository",
 ]

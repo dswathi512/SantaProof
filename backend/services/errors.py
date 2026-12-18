@@ -58,3 +58,27 @@ class InvalidWishlistError(ServiceError):
 
 class WishlistNotFoundError(ServiceError):
     """The actor has no wishlist in this exchange."""
+
+
+class InfeasibleDrawError(ServiceError):
+    """The initial draw cannot produce a valid assignment (too few
+    active participants, infeasible restrictions, or invalid engine
+    output). No partial assignments are persisted."""
+
+
+class DrawAlreadyExistsError(ServiceError):
+    """The exchange already has an active assignment generation; redraws
+    require an explicit future workflow."""
+
+
+class OrphanedGenerationError(ServiceError):
+    """Assignment generation(s) exist for the exchange but no
+    ``active_generation`` pointer is set — a previous write was only
+    partially committed. The draw is rejected rather than risking an
+    overwrite; orphaned data is never auto-activated or deleted."""
+
+
+class ConcurrentModificationError(ServiceError):
+    """The exchange changed between read and write (stale
+    ``version``); the operation was rejected to avoid clobbering newer
+    state."""

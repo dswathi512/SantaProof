@@ -57,9 +57,16 @@ class ExchangeRepository(ABC):
         """Return the exchange or raise ``NotFoundError``."""
 
     @abstractmethod
-    def update(self, exchange: Exchange) -> None:
+    def update(
+        self, exchange: Exchange, *, expected_version: int | None = None
+    ) -> None:
         """Replace a stored exchange. Raises ``NotFoundError`` if the ID is
-        unknown. Does not upsert."""
+        unknown. Does not upsert.
+
+        When ``expected_version`` is given, the update is a compare-and-
+        swap: the stored ``version`` must equal it, otherwise
+        ``VersionConflictError`` is raised and nothing is written. This is
+        the optimistic-concurrency token for lifecycle mutations."""
 
     @abstractmethod
     def list_by_organizer(self, organizer_id: str) -> tuple[Exchange, ...]:
@@ -186,6 +193,12 @@ class AssignmentRepository(ABC):
     ) -> Assignment | None:
         """Return the assignment where ``recipient_id`` is the recipient,
         or None."""
+
+    @abstractmethod
+    def list_generations(self, exchange_id: str) -> tuple[int, ...]:
+        """Return the sorted generation numbers stored for an exchange.
+        Empty tuple when none exist. Used to detect orphaned generations
+        that were persisted without an active-generation pointer."""
 
 
 class GiftProgressRepository(ABC):

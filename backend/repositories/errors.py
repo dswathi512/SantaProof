@@ -20,3 +20,8 @@ class DuplicateError(RepositoryError):
 class ConsistencyError(RepositoryError):
     """Raised when an operation would violate storage invariants
     (e.g. a partial or non-bijective assignment generation)."""
+
+
+class VersionConflictError(ConsistencyError):
+    """Raised when a conditional update's ``expected_version`` no longer
+    matches the stored record — the caller worked from stale state."""
