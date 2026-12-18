@@ -82,3 +82,36 @@ class ConcurrentModificationError(ServiceError):
     """The exchange changed between read and write (stale
     ``version``); the operation was rejected to avoid clobbering newer
     state."""
+
+
+class NoActiveGenerationError(ServiceError):
+    """Recovery was requested but the exchange has no active assignment
+    generation (no draw has been committed)."""
+
+
+class RecoveryPendingError(ServiceError):
+    """A recovery proposal is already awaiting organizer approval for
+    this exchange; a second recovery cannot start until it resolves."""
+
+
+class NoPendingRecoveryError(ServiceError):
+    """No pending recovery proposal exists for this exchange."""
+
+
+class StaleProposalError(ServiceError):
+    """The pending proposal no longer matches current exchange state
+    (version, active generation, roster, restrictions, or gift
+    metadata). It was discarded; recalculation is required."""
+
+
+class AssignmentsUnavailableError(ServiceError):
+    """The active assignment generation no longer matches the current
+    JOINED roster (e.g. a dropout is pending recovery). Assignment reads
+    fail closed until a consistent generation is activated. The message
+    never identifies participants or pairs."""
+
+
+class RecoveryComputationError(ServiceError):
+    """The recovery engine could not compute a plan from the supplied
+    state (inconsistent roster, restrictions, or assignments). Internal
+    engine details are chained, not exposed."""

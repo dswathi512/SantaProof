@@ -7,6 +7,7 @@ no storage or AWS details.
 
 from .assignment_service import AssignmentService, MyAssignment
 from .errors import (
+    AssignmentsUnavailableError,
     ConcurrentModificationError,
     DrawAlreadyExistsError,
     DuplicateParticipationError,
@@ -18,19 +19,26 @@ from .errors import (
     InvalidParticipantTransitionError,
     InvalidRestrictionError,
     InvalidWishlistError,
+    NoActiveGenerationError,
+    NoPendingRecoveryError,
     OrphanedGenerationError,
     ParticipantNotFoundError,
+    RecoveryComputationError,
+    RecoveryPendingError,
     ServiceError,
+    StaleProposalError,
     UnauthorizedError,
     UserNotFoundError,
     WishlistNotFoundError,
 )
 from .exchange_service import ExchangeService
 from .participant_service import ParticipantService
+from .recovery_service import RecoveryService
 from .wishlist_service import WishlistService
 
 __all__ = [
     "AssignmentService",
+    "AssignmentsUnavailableError",
     "ConcurrentModificationError",
     "DrawAlreadyExistsError",
     "DuplicateParticipationError",
@@ -44,10 +52,16 @@ __all__ = [
     "InvalidRestrictionError",
     "InvalidWishlistError",
     "MyAssignment",
+    "NoActiveGenerationError",
+    "NoPendingRecoveryError",
     "OrphanedGenerationError",
     "ParticipantNotFoundError",
     "ParticipantService",
+    "RecoveryComputationError",
+    "RecoveryPendingError",
+    "RecoveryService",
     "ServiceError",
+    "StaleProposalError",
     "UnauthorizedError",
     "UserNotFoundError",
     "WishlistNotFoundError",

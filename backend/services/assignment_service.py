@@ -28,6 +28,7 @@ from matching.errors import InfeasibleMatchingError
 from matching.initial_draw import initial_draw
 from matching.validate import validate_matching
 from models import (
+    Assignment,
     Exchange,
     ExchangeStatus,
     Participant,
@@ -45,6 +46,7 @@ from repositories import (
 )
 
 from .errors import (
+    AssignmentsUnavailableError,
     ConcurrentModificationError,
     DrawAlreadyExistsError,
     ExchangeNotFoundError,
@@ -207,12 +209,7 @@ class AssignmentService:
         participant = self._require_joined_participant(
             exchange_id, actor_user_id
         )
-        generation = exchange.active_generation
-        if generation is None:
-            return None
-        assignment = self._assignments.get_for_giver(
-            exchange_id, generation, participant.participant_id
-        )
+        assignment = self._active_assignment(exchange, participant)
         if assignment is None:
             return None
         recipient = self._participants.get(
@@ -220,7 +217,7 @@ class AssignmentService:
         )
         return MyAssignment(
             exchange_id=exchange_id,
-            generation=generation,
+            generation=exchange.active_generation,
             recipient_participant_id=recipient.participant_id,
             recipient_user_id=recipient.user_id,
         )
@@ -238,12 +235,7 @@ class AssignmentService:
         participant = self._require_joined_participant(
             exchange_id, actor_user_id
         )
-        generation = exchange.active_generation
-        if generation is None:
-            return None
-        assignment = self._assignments.get_for_giver(
-            exchange_id, generation, participant.participant_id
-        )
+        assignment = self._active_assignment(exchange, participant)
         if assignment is None:
             return None
         try:
@@ -254,6 +246,50 @@ class AssignmentService:
             return None
 
     # -- internals ---------------------------------------------------------------
+
+    def _active_assignment(
+        self, exchange: Exchange, participant: Participant
+    ) -> Assignment | None:
+        """Return the participant's assignment in the ACTIVE generation,
+        but only if that generation is consistent with the current
+        JOINED roster.
+
+        Consistency rule: the generation's giver set AND recipient set
+        must both equal the current JOINED participant-id set exactly.
+        After a dropout — pending approval, rejected, infeasible, or
+        failed recovery — the stored generation still covers the dropped
+        participant, so reads fail closed with
+        ``AssignmentsUnavailableError`` until a consistent generation is
+        activated. No fallback to other generations, no auto-repair,
+        and no participant-identifying detail in the error.
+        """
+        generation = exchange.active_generation
+        if generation is None:
+            return None
+        try:
+            stored = self._assignments.get_generation(
+                exchange.exchange_id, generation
+            )
+        except NotFoundError:
+            raise AssignmentsUnavailableError(
+                f"assignments for exchange {exchange.exchange_id!r} are "
+                "temporarily unavailable pending recovery"
+            ) from None
+        joined_ids = {
+            p.participant_id
+            for p in self._participants.list_by_exchange(exchange.exchange_id)
+            if p.participation_status is ParticipantStatus.JOINED
+        }
+        givers = {a.giver_id for a in stored}
+        recipients = {a.recipient_id for a in stored}
+        if givers != joined_ids or recipients != joined_ids:
+            raise AssignmentsUnavailableError(
+                f"assignments for exchange {exchange.exchange_id!r} are "
+                "temporarily unavailable pending recovery"
+            )
+        return self._assignments.get_for_giver(
+            exchange.exchange_id, generation, participant.participant_id
+        )
 
     def _require_exchange(self, exchange_id: str) -> Exchange:
         try:
