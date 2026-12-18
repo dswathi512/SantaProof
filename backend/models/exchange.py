@@ -19,7 +19,7 @@ from .common import (
     require_positive_int,
     require_text,
 )
-from .enums import ExchangeStatus
+from .enums import ExchangeStatus, OrganizerParticipationMode
 
 
 @dataclass(frozen=True)
@@ -33,6 +33,7 @@ class Exchange(DomainModel):
     status: ExchangeStatus
     version: int
     created_at: datetime
+    organizer_mode: OrganizerParticipationMode = OrganizerParticipationMode.ORGANIZER_ONLY
 
     def __post_init__(self) -> None:
         require_text(self.exchange_id, "exchange_id")
@@ -48,6 +49,13 @@ class Exchange(DomainModel):
         )
         require_positive_int(self.version, "version")
         require_datetime(self.created_at, "created_at")
+        object.__setattr__(
+            self,
+            "organizer_mode",
+            require_enum(
+                OrganizerParticipationMode, self.organizer_mode, "organizer_mode"
+            ),
+        )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Exchange:
@@ -61,4 +69,7 @@ class Exchange(DomainModel):
             status=get_field(data, "status"),
             version=get_field(data, "version"),
             created_at=parse_datetime(get_field(data, "created_at"), "created_at"),
+            organizer_mode=data.get(
+                "organizer_mode", OrganizerParticipationMode.ORGANIZER_ONLY
+            ),
         )

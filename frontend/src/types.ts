@@ -9,6 +9,10 @@ export type ExchangeStatus =
   | 'completed'
   | 'cancelled';
 
+export type OrganizerParticipationMode =
+  | 'organizer_only'
+  | 'organizer_and_participant';
+
 export type ParticipantStatus = 'joined' | 'dropped_out' | 'removed';
 
 export type GiftStatus = 'not_started' | 'planning' | 'purchased' | 'wrapped_ready';
@@ -42,6 +46,7 @@ export interface Exchange {
   status: ExchangeStatus;
   version: number;
   created_at: string;
+  organizer_mode: OrganizerParticipationMode;
 }
 
 export interface Participant {

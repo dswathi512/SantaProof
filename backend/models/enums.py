@@ -34,6 +34,18 @@ class GiftTransferability(StrEnum):
     NO = "no"
 
 
+class OrganizerParticipationMode(StrEnum):
+    """Whether the exchange creator also joins as a participant.
+
+    Creation-time choice only — its effect is persisted as the presence
+    (ORGANIZER_AND_PARTICIPANT) or absence (ORGANIZER_ONLY) of a normal
+    ``Participant`` record, so no field on ``Exchange`` is required.
+    """
+
+    ORGANIZER_ONLY = "organizer_only"
+    ORGANIZER_AND_PARTICIPANT = "organizer_and_participant"
+
+
 class RecoveryStatus(StrEnum):
     SUCCESS = "success"
     NO_VALID_PLAN = "no_valid_plan"
