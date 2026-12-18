@@ -49,3 +49,12 @@ class InvalidOrganizerModeError(ServiceError):
 class InvalidParticipantTransitionError(ServiceError):
     """The requested participant status transition is not allowed by the
     participant lifecycle."""
+
+
+class InvalidWishlistError(ServiceError):
+    """The wishlist payload violates domain-model constraints. The message
+    never includes wishlist contents."""
+
+
+class WishlistNotFoundError(ServiceError):
+    """The actor has no wishlist in this exchange."""

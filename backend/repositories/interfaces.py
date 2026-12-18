@@ -133,6 +133,11 @@ class WishlistRepository(ABC):
         """Return the participant's wishlist or raise ``NotFoundError``."""
 
     @abstractmethod
+    def delete(self, exchange_id: str, participant_id: str) -> None:
+        """Remove the participant's wishlist. Raises ``NotFoundError`` if
+        no wishlist exists for that participant in the exchange."""
+
+    @abstractmethod
     def list_by_exchange(self, exchange_id: str) -> tuple[Wishlist, ...]:
         """List wishlists belonging to participants of an exchange."""
 

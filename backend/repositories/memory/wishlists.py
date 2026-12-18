@@ -47,6 +47,15 @@ class InMemoryWishlistRepository(WishlistRepository):
                     f"in exchange {exchange_id!r}"
                 ) from None
 
+    def delete(self, exchange_id: str, participant_id: str) -> None:
+        key = (exchange_id, participant_id)
+        with self._lock:
+            if self._wishlists.pop(key, None) is None:
+                raise NotFoundError(
+                    f"wishlist not found for participant {participant_id!r} "
+                    f"in exchange {exchange_id!r}"
+                )
+
     def list_by_exchange(self, exchange_id: str) -> tuple[Wishlist, ...]:
         with self._lock:
             return tuple(

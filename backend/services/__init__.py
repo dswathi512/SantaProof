@@ -13,13 +13,16 @@ from .errors import (
     InvalidOrganizerModeError,
     InvalidParticipantTransitionError,
     InvalidRestrictionError,
+    InvalidWishlistError,
     ParticipantNotFoundError,
     ServiceError,
     UnauthorizedError,
     UserNotFoundError,
+    WishlistNotFoundError,
 )
 from .exchange_service import ExchangeService
 from .participant_service import ParticipantService
+from .wishlist_service import WishlistService
 
 __all__ = [
     "DuplicateParticipationError",
@@ -30,9 +33,12 @@ __all__ = [
     "InvalidOrganizerModeError",
     "InvalidParticipantTransitionError",
     "InvalidRestrictionError",
+    "InvalidWishlistError",
     "ParticipantNotFoundError",
     "ParticipantService",
     "ServiceError",
     "UnauthorizedError",
     "UserNotFoundError",
+    "WishlistNotFoundError",
+    "WishlistService",
 ]
