@@ -1,0 +1,52 @@
+"""In-memory ExchangeRepository."""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import replace
+
+from models import Exchange
+from repositories.errors import DuplicateError, NotFoundError
+from repositories.interfaces import ExchangeRepository
+
+
+class InMemoryExchangeRepository(ExchangeRepository):
+    def __init__(self) -> None:
+        self._exchanges: dict[str, Exchange] = {}
+        self._lock = threading.RLock()
+
+    def add(self, exchange: Exchange) -> None:
+        if not isinstance(exchange, Exchange):
+            raise TypeError(
+                f"exchange must be an Exchange instance, got {type(exchange).__name__}"
+            )
+        with self._lock:
+            if exchange.exchange_id in self._exchanges:
+                raise DuplicateError(
+                    f"exchange already exists: {exchange.exchange_id!r}"
+                )
+            self._exchanges[exchange.exchange_id] = exchange
+
+    def get(self, exchange_id: str) -> Exchange:
+        with self._lock:
+            try:
+                return self._exchanges[exchange_id]
+            except KeyError:
+                raise NotFoundError(f"exchange not found: {exchange_id!r}") from None
+
+    def update(self, exchange: Exchange) -> None:
+        if not isinstance(exchange, Exchange):
+            raise TypeError(
+                f"exchange must be an Exchange instance, got {type(exchange).__name__}"
+            )
+        with self._lock:
+            if exchange.exchange_id not in self._exchanges:
+                raise NotFoundError(f"exchange not found: {exchange.exchange_id!r}")
+            self._exchanges[exchange.exchange_id] = exchange
+
+    def list_by_organizer(self, organizer_id: str) -> tuple[Exchange, ...]:
+        with self._lock:
+            return tuple(
+                replace(e) for e in self._exchanges.values()
+                if e.organizer_id == organizer_id
+            )
