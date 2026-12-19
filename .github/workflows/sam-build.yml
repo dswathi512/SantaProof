@@ -1,0 +1,77 @@
+name: SAM Build
+
+# Dockerless Lambda build: runs `sam build` (no --use-container) on a
+# hosted Ubuntu runner so Python dependencies — notably the native
+# `cryptography` wheel — are resolved for Linux x86_64 / Python 3.12,
+# matching the AWS Lambda python3.12 runtime (Amazon Linux 2023).
+#
+# This workflow never deploys and never uses AWS credentials.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "backend/**"
+      - "infra/sam/**"
+      - ".github/workflows/sam-build.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: infra/sam
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools (make) and SAM CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make
+          python -m pip install --upgrade pip
+          pip install aws-sam-cli cfn-lint
+
+      - name: Validate SAM template
+        run: sam validate --lint
+
+      - name: Build Lambda artifacts (no container)
+        run: sam build
+
+      - name: Verify package contents
+        working-directory: infra/sam/.aws-sam/build/ApiFunction
+        run: |
+          echo "=== top-level entries ==="
+          ls -1 | head -40
+          echo "=== Python packages present ==="
+          for pkg in auth handlers matching models recovery repositories security services bootstrap.py; do
+            test -e "$pkg" && echo "OK  $pkg" || echo "MISSING  $pkg"
+          done
+          echo "=== native binaries ==="
+          find . -name "*.so" -o -name "*.pyd" -o -name "*.dll" | sort
+          echo "=== ELF magic check on .so files ==="
+          find . -name "*.so" -print0 | while IFS= read -r -d '' f; do
+            magic=$(head -c 4 "$f" | od -An -tx1 | tr -d ' ')
+            echo "$f -> $magic"
+            test "$magic" = "7f454c46" || { echo "NOT ELF: $f"; exit 1; }
+          done
+          test -z "$(find . -name '*.dll' -o -name '*.pyd')" || { echo "Windows binaries found"; exit 1; }
+          echo "=== package size ==="
+          du -sh .
+          find . -type f | wc -l
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: santaproof-lambda-build
+          path: infra/sam/.aws-sam/build/
+          retention-days: 14
+          if-no-files-found: error

@@ -1,0 +1,406 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >-
+  SantaProof — privacy-preserving Secret Santa.
+  Cognito (auth) + API Gateway HTTP API + Lambda (Python) + DynamoDB + KMS.
+
+# Deploy with:  sam build --use-container && sam deploy --guided
+# See infra/sam/README.md for prerequisites and the full sequence.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    Description: Deployment environment name (dev/staging/prod).
+    AllowedPattern: '^[a-z0-9-]+$'
+  TablePrefix:
+    Type: String
+    Default: SantaProof-
+    Description: >-
+      Prefix for DynamoDB table names. Must match what the backend
+      resolves via SANTAPROOF_TABLE_PREFIX (default "SantaProof-").
+  CorsAllowedOrigins:
+    Type: String
+    Default: ''
+    Description: >-
+      Comma-separated exact origins allowed for CORS (e.g. the Amplify
+      app URL). Empty = no CORS headers emitted by the API.
+
+Resources:
+  # ------------------------------------------------------------------
+  # Cognito — user pool + public app client for the React SPA
+  # ------------------------------------------------------------------
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub santaproof-${Environment}
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      MfaConfiguration: 'OFF'
+      DeletionProtection: INACTIVE
+      UsernameConfiguration:
+        CaseSensitive: false
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub santaproof-web-${Environment}
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false # public SPA client — no client secret
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      PreventUserExistenceErrors: ENABLED
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+
+  # ------------------------------------------------------------------
+  # KMS — envelope-encryption key for assignments + recovery proposals
+  # ------------------------------------------------------------------
+  SantaProofKmsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: >-
+        SantaProof envelope cipher key — encrypts assignment mappings
+        and recovery proposal payloads at the application layer.
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowRootAccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: '*'
+          # Data-plane use (GenerateDataKey/Decrypt) is granted to the
+          # Lambda execution role via its identity policy — the root
+          # statement above delegates authorization to IAM.
+
+  SantaProofKmsAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub alias/santaproof-${Environment}
+      TargetKeyId: !GetAtt SantaProofKmsKey.Arn
+
+  # ------------------------------------------------------------------
+  # DynamoDB — key schemas mirror repositories/dynamodb/tables.py
+  # ------------------------------------------------------------------
+  UsersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+      TableName: !Sub ${TablePrefix}Users
+
+  ExchangesTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TableName: !Sub ${TablePrefix}Exchanges
+      KeySchema:
+        - AttributeName: exchange_id
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: exchange_id
+          AttributeType: S
+        - AttributeName: organizer_id
+          AttributeType: S
+      GlobalSecondaryIndexes:
+        - IndexName: OrganizerIdIndex
+          KeySchema:
+            - AttributeName: organizer_id
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+          ProvisionedThroughput:
+            ReadCapacityUnits: 5
+            WriteCapacityUnits: 5
+
+  ParticipantsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TableName: !Sub ${TablePrefix}Participants
+      KeySchema:
+        - AttributeName: exchange_id
+          KeyType: HASH
+        - AttributeName: participant_id
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: exchange_id
+          AttributeType: S
+        - AttributeName: participant_id
+          AttributeType: S
+
+  RestrictionsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TableName: !Sub ${TablePrefix}Restrictions
+      KeySchema:
+        - AttributeName: exchange_id
+          KeyType: HASH
+        - AttributeName: pair_key
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: exchange_id
+          AttributeType: S
+        - AttributeName: pair_key
+          AttributeType: S
+
+  WishlistsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TableName: !Sub ${TablePrefix}Wishlists
+      KeySchema:
+        - AttributeName: exchange_id
+          KeyType: HASH
+        - AttributeName: participant_id
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: exchange_id
+          AttributeType: S
+        - AttributeName: participant_id
+          AttributeType: S
+
+  GiftProgressTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TableName: !Sub ${TablePrefix}GiftProgress
+      KeySchema:
+        - AttributeName: exchange_id
+          KeyType: HASH
+        - AttributeName: giver_id
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: exchange_id
+          AttributeType: S
+        - AttributeName: giver_id
+          AttributeType: S
+
+  AssignmentsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TableName: !Sub ${TablePrefix}Assignments
+      KeySchema:
+        - AttributeName: exchange_id
+          KeyType: HASH
+        - AttributeName: sort_key
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: exchange_id
+          AttributeType: S
+        - AttributeName: sort_key
+          AttributeType: S
+
+  RecoveryProposalsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TableName: !Sub ${TablePrefix}RecoveryProposals
+      KeySchema:
+        - AttributeName: exchange_id
+          KeyType: HASH
+        - AttributeName: proposal_id
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: exchange_id
+          AttributeType: S
+        - AttributeName: proposal_id
+          AttributeType: S
+
+  IdentityLinksTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TableName: !Sub ${TablePrefix}IdentityLinks
+      KeySchema:
+        - AttributeName: link_key
+          KeyType: HASH
+      AttributeDefinitions:
+        - AttributeName: link_key
+          AttributeType: S
+
+  # ------------------------------------------------------------------
+  # Lambda — single function serving the whole HTTP API
+  # ------------------------------------------------------------------
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub santaproof-api-${Environment}
+      CodeUri: ../../backend
+      Handler: handlers.lambda_entry.handler
+      Runtime: python3.12
+      MemorySize: 512
+      Timeout: 29 # API Gateway HTTP API integration ceiling is 30s
+      Environment:
+        Variables:
+          KMS_KEY_ID: !GetAtt SantaProofKmsKey.Arn
+          COGNITO_ISSUER: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+          COGNITO_CLIENT_ID: !Ref UserPoolClient
+          SANTAPROOF_TABLE_PREFIX: !Ref TablePrefix
+          CORS_ALLOWED_ORIGINS: !Ref CorsAllowedOrigins
+      Policies:
+        # Least-privilege DynamoDB: exactly the operations the
+        # repositories use (Get/Put/Update/Delete/Query/TransactWrite)
+        # on the nine SantaProof tables and their indexes — no Scan,
+        # no BatchGet, no wildcard tables.
+        - PolicyName: SantaProofDynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:TransactWriteItems
+                Resource:
+                  - !GetAtt UsersTable.Arn
+                  - !Sub ${UsersTable.Arn}/index/*
+                  - !GetAtt ExchangesTable.Arn
+                  - !Sub ${ExchangesTable.Arn}/index/*
+                  - !GetAtt ParticipantsTable.Arn
+                  - !Sub ${ParticipantsTable.Arn}/index/*
+                  - !GetAtt RestrictionsTable.Arn
+                  - !Sub ${RestrictionsTable.Arn}/index/*
+                  - !GetAtt WishlistsTable.Arn
+                  - !Sub ${WishlistsTable.Arn}/index/*
+                  - !GetAtt GiftProgressTable.Arn
+                  - !Sub ${GiftProgressTable.Arn}/index/*
+                  - !GetAtt AssignmentsTable.Arn
+                  - !Sub ${AssignmentsTable.Arn}/index/*
+                  - !GetAtt RecoveryProposalsTable.Arn
+                  - !Sub ${RecoveryProposalsTable.Arn}/index/*
+                  - !GetAtt IdentityLinksTable.Arn
+                  - !Sub ${IdentityLinksTable.Arn}/index/*
+        # Envelope cipher needs GenerateDataKey (encrypt) + Decrypt
+        # (decrypt) on the SantaProof KMS key only.
+        - PolicyName: SantaProofKmsEnvelopeAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !GetAtt SantaProofKmsKey.Arn
+      Events:
+        Proxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SantaProofApi
+            Path: /{proxy+}
+            Method: ANY
+            Auth:
+              Authorizer: CognitoJwt
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SantaProofApi
+            Path: /health
+            Method: GET
+            # No Auth — public liveness route (matches backend contract).
+    Metadata:
+      BuildMethod: makefile
+
+  # ------------------------------------------------------------------
+  # API Gateway HTTP API — JWT authorizer on everything but /health
+  # ------------------------------------------------------------------
+  SantaProofApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      Auth:
+        Authorizers:
+          CognitoJwt:
+            IdentitySource: $request.header.Authorization
+            JwtConfiguration:
+              issuer: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+              audience:
+                - !Ref UserPoolClient
+
+Outputs:
+  ApiEndpoint:
+    Description: Base URL for the SantaProof API (set as VITE_API_BASE_URL)
+    Value: !GetAtt SantaProofApi.ApiEndpoint
+  UserPoolId:
+    Description: Cognito User Pool ID (set as VITE_COGNITO_USER_POOL_ID)
+    Value: !Ref UserPool
+  UserPoolClientId:
+    Description: Cognito app client ID (set as VITE_COGNITO_CLIENT_ID)
+    Value: !Ref UserPoolClient
+  AwsRegion:
+    Description: Deployment region (set as VITE_AWS_REGION)
+    Value: !Ref AWS::Region
+  CognitoIssuer:
+    Description: Expected JWT issuer — must equal the Lambda's COGNITO_ISSUER
+    Value: !Sub https://cognito-idp.${AWS::Region}.amazonaws.com/${UserPool}
+  TablePrefix:
+    Description: DynamoDB table name prefix in use
+    Value: !Ref TablePrefix
