@@ -82,13 +82,15 @@ def test_h_outsider_denied_everywhere(env):
 def test_h_dropped_and_removed_lose_all_access(env):
     ex = drawn_exchange(env, ("alice", "bob", "carol", "dave"),
                         exchange_id="ex-h2")
-    # drop alice via service, remove bob via organizer
+    # drop alice via the controlled recovery path; bob's REMOVED state
+    # is injected at repository level (post-draw service transitions
+    # are prohibited — recovery is the only roster-change path).
     env["recovery_service"].request_dropout(
         ex.exchange_id, actor_user_id="alice"
     )
-    env["participant_service"].update_status(
+    env["participants"].update_status(
         ex.exchange_id, participant_id(env, ex, "bob"),
-        ParticipantStatus.REMOVED, actor_user_id="org",
+        ParticipantStatus.REMOVED,
     )
     for user in ("alice", "bob"):
         with pytest.raises(UnauthorizedError):

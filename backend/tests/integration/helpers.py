@@ -23,6 +23,7 @@ from repositories import (
     InMemoryExchangeRepository,
     InMemoryGiftProgressRepository,
     InMemoryParticipantRepository,
+    InMemoryPendingRecoveryRepository,
     InMemoryRestrictionRepository,
     InMemoryUserRepository,
     InMemoryWishlistRepository,
@@ -87,6 +88,7 @@ def build_env(users=ALL_USERS) -> dict:
         assignments=repos["assignments"],
         wishlists=repos["wishlists"],
         gifts=repos["gifts"],
+        proposals=InMemoryPendingRecoveryRepository(),
     )
     return repos
 

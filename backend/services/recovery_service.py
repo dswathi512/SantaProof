@@ -28,7 +28,7 @@ draw. A conflict between them leaves a detectable orphaned generation.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from matching.errors import InvalidMatchingError
@@ -38,6 +38,8 @@ from models import (
     GiftProgress,
     Participant,
     ParticipantStatus,
+    RecoveryProposal,
+    RecoveryProposalStatus,
     RecoveryResult,
     RecoveryStatus,
     Restriction,
@@ -51,11 +53,16 @@ from repositories import (
     GiftProgressRepository,
     NotFoundError,
     ParticipantRepository,
+    PendingRecoveryRepository,
     RestrictionRepository,
+    UnitOfWork,
     VersionConflictError,
     WishlistRepository,
 )
+from repositories.dynamodb.proposals import proposal_id_for_attempt
+from repositories.dynamodb.unit_of_work import ConsistencyError
 
+from ._authz import require_joined_participant, require_organizer
 from .errors import (
     ConcurrentModificationError,
     ExchangeNotFoundError,
@@ -66,7 +73,6 @@ from .errors import (
     RecoveryComputationError,
     RecoveryPendingError,
     StaleProposalError,
-    UnauthorizedError,
 )
 
 _RECOVERABLE_STATUSES = frozenset(
@@ -74,19 +80,12 @@ _RECOVERABLE_STATUSES = frozenset(
 )
 
 
-@dataclass(frozen=True)
-class _PendingProposal:
-    """Private approval-pending recovery plan. Contains the mapping —
-    never leave the service layer."""
-
-    exchange_id: str
-    dropped_participant_id: str
-    base_version: int
-    base_generation: int
-    roster_signature: tuple
-    plan: RecoveryPlan
-    result: RecoveryResult
-    created_at: datetime
+def _as_tuples(value):
+    """Recursively convert lists to tuples so a persisted signature
+    compares equal to the freshly computed one."""
+    if isinstance(value, (list, tuple)):
+        return tuple(_as_tuples(v) for v in value)
+    return value
 
 
 def _roster_signature(
@@ -150,6 +149,8 @@ class RecoveryService:
         assignments: AssignmentRepository,
         wishlists: WishlistRepository,
         gifts: GiftProgressRepository,
+        proposals: PendingRecoveryRepository,
+        unit_of_work: UnitOfWork | None = None,
     ) -> None:
         self._exchanges = exchanges
         self._participants = participants
@@ -157,10 +158,8 @@ class RecoveryService:
         self._assignments = assignments
         self._wishlists = wishlists
         self._gifts = gifts
-        # Per-instance pending proposals (local phase; a durable store is
-        # an AWS-phase concern). Keyed by exchange_id — at most one
-        # pending recovery per exchange.
-        self._pending: dict[str, _PendingProposal] = {}
+        self._proposals = proposals
+        self._unit_of_work = unit_of_work
 
     # -- participant-facing ----------------------------------------------------
 
@@ -184,7 +183,7 @@ class RecoveryService:
             exchange_id, actor_user_id
         )
         self._require_recoverable(exchange)
-        if exchange_id in self._pending:
+        if self._has_pending(exchange_id):
             raise RecoveryPendingError(
                 f"exchange {exchange_id!r} already has a pending "
                 "recovery proposal awaiting organizer approval"
@@ -231,26 +230,21 @@ class RecoveryService:
         )
         signature = _roster_signature(post_drop, restrictions, gifts)
 
-        self._participants.update_status(
-            exchange_id, participant.participant_id,
-            ParticipantStatus.DROPPED_OUT,
-        )
-
         if plan.requires_organizer_approval:
-            result = _plan_result(plan)
-            self._pending[exchange_id] = _PendingProposal(
-                exchange_id=exchange_id,
-                dropped_participant_id=participant.participant_id,
-                base_version=exchange.version,
-                base_generation=generation,
+            return self._commit_dropout(
+                exchange=exchange,
+                participant_id=participant.participant_id,
+                generation=generation,
                 roster_signature=signature,
                 plan=plan,
-                result=result,
-                created_at=datetime.now(UTC),
             )
-            return result
 
-        self._activate(exchange, plan, expected_version=exchange.version)
+        self._commit_activation(
+            exchange=exchange,
+            participant_id=participant.participant_id,
+            generation=plan.generation,
+            assignments=plan.assignments,
+        )
         return _plan_result(plan)
 
     # -- organizer-facing --------------------------------------------------------
@@ -266,16 +260,12 @@ class RecoveryService:
         """
         exchange = self._require_exchange(exchange_id)
         self._require_organizer(exchange, actor_user_id)
-        proposal = self._pending.get(exchange_id)
-        if proposal is None:
-            raise NoPendingRecoveryError(
-                f"no pending recovery proposal for exchange {exchange_id!r}"
-            )
+        proposal = self._pending_proposal(exchange_id)
         self._require_fresh(exchange, proposal)
-        self._activate(exchange, proposal.plan,
-                       expected_version=exchange.version)
-        del self._pending[exchange_id]
-        return _plan_result(proposal.plan, approved=True)
+        self._commit_approval(exchange, proposal)
+        return replace(
+            proposal.result, status=RecoveryStatus.SUCCESS
+        )
 
     def reject_recovery(
         self, exchange_id: str, *, actor_user_id: str
@@ -286,11 +276,28 @@ class RecoveryService:
         ``retry_recovery``."""
         exchange = self._require_exchange(exchange_id)
         self._require_organizer(exchange, actor_user_id)
-        if exchange_id not in self._pending:
-            raise NoPendingRecoveryError(
-                f"no pending recovery proposal for exchange {exchange_id!r}"
+        proposal = self._pending_proposal(exchange_id)
+        uow = self._unit_of_work
+        if uow is None:
+            self._proposals.transition_status(
+                exchange_id,
+                proposal.proposal_id,
+                RecoveryProposalStatus.REJECTED,
             )
-        del self._pending[exchange_id]
+            return
+        try:
+            with uow:
+                uow.proposals.transition_status(
+                    exchange_id,
+                    proposal.proposal_id,
+                    RecoveryProposalStatus.REJECTED,
+                )
+                uow.commit()
+        except (VersionConflictError, ConsistencyError) as exc:
+            raise ConcurrentModificationError(
+                f"exchange {exchange_id!r} changed during recovery "
+                "rejection; no changes were persisted"
+            ) from exc
 
     def retry_recovery(
         self,
@@ -308,7 +315,7 @@ class RecoveryService:
         exchange = self._require_exchange(exchange_id)
         self._require_organizer(exchange, actor_user_id)
         self._require_recoverable(exchange)
-        if exchange_id in self._pending:
+        if self._has_pending(exchange_id):
             raise RecoveryPendingError(
                 f"exchange {exchange_id!r} already has a pending "
                 "recovery proposal awaiting organizer approval"
@@ -365,52 +372,66 @@ class RecoveryService:
 
         signature = _roster_signature(roster, restrictions, gifts)
         if plan.requires_organizer_approval:
-            result = _plan_result(plan)
-            self._pending[exchange_id] = _PendingProposal(
+            proposal = self._store_proposal(
                 exchange_id=exchange_id,
                 dropped_participant_id=participant_id,
                 base_version=exchange.version,
                 base_generation=generation,
                 roster_signature=signature,
                 plan=plan,
-                result=result,
-                created_at=datetime.now(UTC),
+                roster_version=exchange.roster_version,
             )
-            return result
+            return proposal.result
 
-        self._activate(exchange, plan, expected_version=exchange.version)
+        self._commit_activation(
+            exchange=exchange,
+            participant_id=None,
+            generation=plan.generation,
+            assignments=plan.assignments,
+            bump_roster=False,
+        )
         return _plan_result(plan)
 
     # -- internals ---------------------------------------------------------------
 
     def _activate(
-        self, exchange: Exchange, plan: RecoveryPlan, *, expected_version: int
+        self,
+        exchange: Exchange,
+        *,
+        generation: int,
+        assignments: tuple,
+        expected_version: int,
+        expected_roster_version: int | None = None,
     ) -> None:
         """Persist the plan's generation, then CAS-activate it.
 
         Generation is written first (atomic, validated bijection); the
         exchange update is the commit point. A version conflict leaves
         an orphaned generation — detectable via ``list_generations``.
+        Only used when no UnitOfWork is configured; the UoW paths commit
+        generation + activation + proposal transition in one transaction.
         """
-        if plan.generation in self._assignments.list_generations(
+        if generation in self._assignments.list_generations(
             exchange.exchange_id
         ):
             raise OrphanedGenerationError(
-                f"generation {plan.generation} already stored for "
+                f"generation {generation} already stored for "
                 f"exchange {exchange.exchange_id!r} but is not the "
                 "active generation; reconciliation required"
             )
         self._assignments.replace_generation(
-            exchange.exchange_id, plan.generation, plan.assignments
+            exchange.exchange_id, generation, assignments
         )
         updated = replace(
             exchange,
-            active_generation=plan.generation,
+            active_generation=generation,
             version=exchange.version + 1,
         )
         try:
             self._exchanges.update(
-                updated, expected_version=expected_version
+                updated,
+                expected_version=expected_version,
+                expected_roster_version=expected_roster_version,
             )
         except VersionConflictError as exc:
             raise ConcurrentModificationError(
@@ -420,7 +441,7 @@ class RecoveryService:
             ) from exc
 
     def _require_fresh(
-        self, exchange: Exchange, proposal: _PendingProposal
+        self, exchange: Exchange, proposal: RecoveryProposal
     ) -> None:
         """Stale-proposal check: exchange version, active generation,
         and the full roster/restriction/gift signature must all match
@@ -439,15 +460,291 @@ class RecoveryService:
             gifts = self._gifts.list_by_exchange(exchange.exchange_id)
             stale = (
                 _roster_signature(participants, restrictions, gifts)
-                != proposal.roster_signature
+                != _as_tuples(proposal.roster_signature)
             )
         if stale:
-            del self._pending[exchange.exchange_id]
+            self._proposals.transition_status(
+                exchange.exchange_id,
+                proposal.proposal_id,
+                RecoveryProposalStatus.STALE,
+            )
             raise StaleProposalError(
                 f"recovery proposal for exchange {exchange.exchange_id!r} "
                 "is stale (roster, version, or generation changed); "
                 "recalculate via retry_recovery"
             )
+
+    def _has_pending(self, exchange_id: str) -> bool:
+        try:
+            self._proposals.get_pending(exchange_id)
+        except NotFoundError:
+            return False
+        return True
+
+    def _pending_proposal(self, exchange_id: str) -> RecoveryProposal:
+        try:
+            return self._proposals.get_pending(exchange_id)
+        except NotFoundError:
+            raise NoPendingRecoveryError(
+                f"no pending recovery proposal for exchange {exchange_id!r}"
+            ) from None
+
+    def _build_proposal(
+        self,
+        *,
+        exchange_id: str,
+        attempt: int,
+        dropped_participant_id: str,
+        base_version: int,
+        base_generation: int,
+        roster_signature: tuple,
+        plan: RecoveryPlan,
+        roster_version: int | None = None,
+    ) -> RecoveryProposal:
+        return RecoveryProposal(
+            exchange_id=exchange_id,
+            proposal_id=proposal_id_for_attempt(attempt),
+            attempt=attempt,
+            status=RecoveryProposalStatus.PENDING,
+            dropped_participant_id=dropped_participant_id,
+            base_version=base_version,
+            base_generation=base_generation,
+            roster_signature=roster_signature,
+            plan_generation=plan.generation,
+            assignments=plan.assignments,
+            changed_count=plan.changed_count,
+            privacy_risk=plan.privacy_risk,
+            purchase_disruption=plan.purchase_disruption,
+            gift_issues=plan.gift_issues,
+            privacy_exceptions=plan.privacy_exceptions,
+            requires_organizer_approval=plan.requires_organizer_approval,
+            result=_plan_result(plan),
+            created_at=datetime.now(UTC),
+            roster_version=roster_version,
+        )
+
+    def _store_proposal(
+        self,
+        *,
+        exchange_id: str,
+        dropped_participant_id: str,
+        base_version: int,
+        base_generation: int,
+        roster_signature: tuple,
+        plan: RecoveryPlan,
+        roster_version: int | None = None,
+    ) -> RecoveryProposal:
+        attempt = self._proposals.next_attempt(exchange_id)
+        proposal = self._build_proposal(
+            exchange_id=exchange_id,
+            attempt=attempt,
+            dropped_participant_id=dropped_participant_id,
+            base_version=base_version,
+            base_generation=base_generation,
+            roster_signature=roster_signature,
+            plan=plan,
+            roster_version=roster_version,
+        )
+        uow = self._unit_of_work
+        if uow is None:
+            self._proposals.create(proposal, expected_attempt=attempt)
+            return proposal
+        try:
+            with uow:
+                uow.proposals.create(proposal, expected_attempt=attempt)
+                uow.commit()
+        except (VersionConflictError, ConsistencyError) as exc:
+            raise ConcurrentModificationError(
+                f"exchange {exchange_id!r} changed during recovery "
+                "retry; no proposal was persisted"
+            ) from exc
+        return proposal
+
+    def _commit_dropout(
+        self,
+        *,
+        exchange: Exchange,
+        participant_id: str,
+        generation: int,
+        roster_signature: tuple,
+        plan: RecoveryPlan,
+    ) -> RecoveryResult:
+        """Approval-required dropout: participant status, proposal
+        create (proposal + STATE claim), and roster_version bump commit
+        together when a UnitOfWork is configured."""
+        exchange_id = exchange.exchange_id
+        attempt = self._proposals.next_attempt(exchange_id)
+        proposal = self._build_proposal(
+            exchange_id=exchange_id,
+            attempt=attempt,
+            dropped_participant_id=participant_id,
+            base_version=exchange.version,
+            base_generation=generation,
+            roster_signature=roster_signature,
+            plan=plan,
+            roster_version=exchange.roster_version + 1,
+        )
+        if self._unit_of_work is None:
+            self._participants.update_status(
+                exchange_id, participant_id, ParticipantStatus.DROPPED_OUT
+            )
+            self._proposals.create(proposal, expected_attempt=attempt)
+            return proposal.result
+        uow = self._unit_of_work
+        try:
+            with uow:
+                uow.participants.update_status(
+                    exchange_id, participant_id,
+                    ParticipantStatus.DROPPED_OUT,
+                )
+                uow.proposals.create(
+                    proposal, expected_attempt=attempt
+                )
+                uow.bump_roster_version(exchange_id)
+                uow.commit()
+        except (VersionConflictError, ConsistencyError) as exc:
+            raise ConcurrentModificationError(
+                f"exchange {exchange_id!r} changed during dropout; "
+                "no changes were persisted"
+            ) from exc
+        return proposal.result
+
+    def _commit_activation(
+        self,
+        *,
+        exchange: Exchange,
+        participant_id: str | None,
+        generation: int,
+        assignments: tuple,
+        bump_roster: bool = True,
+    ) -> None:
+        """Non-approval activation: generation save, activation CAS and
+        (when ``participant_id`` is given) the dropout status commit
+        together when a UnitOfWork is configured. ``bump_roster`` marks
+        whether the operation changed recovery-relevant roster state —
+        a dropout does, a retry on an already-dropped participant does
+        not. The bump merges into the exchange update — no separate
+        write."""
+        exchange_id = exchange.exchange_id
+        expected = exchange.version
+        if generation in self._assignments.list_generations(exchange_id):
+            raise OrphanedGenerationError(
+                f"generation {generation} already stored for "
+                f"exchange {exchange_id!r} but is not the "
+                "active generation; reconciliation required"
+            )
+        if self._unit_of_work is None:
+            if participant_id is not None:
+                self._participants.update_status(
+                    exchange_id, participant_id,
+                    ParticipantStatus.DROPPED_OUT,
+                )
+            self._activate(
+                exchange,
+                generation=generation,
+                assignments=assignments,
+                expected_version=expected,
+                expected_roster_version=exchange.roster_version,
+            )
+            return
+        updated = replace(
+            exchange,
+            active_generation=generation,
+            version=expected + 1,
+        )
+        uow = self._unit_of_work
+        try:
+            with uow:
+                if participant_id is not None:
+                    uow.participants.update_status(
+                        exchange_id, participant_id,
+                        ParticipantStatus.DROPPED_OUT,
+                    )
+                uow.assignments.replace_generation(
+                    exchange_id, generation, assignments
+                )
+                uow.exchanges.update(
+                    updated,
+                    expected_version=expected,
+                    expected_roster_version=exchange.roster_version,
+                )
+                if bump_roster:
+                    uow.bump_roster_version(exchange_id)
+                uow.commit()
+        except (VersionConflictError, ConsistencyError) as exc:
+            raise ConcurrentModificationError(
+                f"exchange {exchange_id!r} changed during recovery "
+                "activation; no changes were persisted"
+            ) from exc
+
+    def _commit_approval(
+        self, exchange: Exchange, proposal: RecoveryProposal
+    ) -> None:
+        """Approve a pending proposal: activate its encrypted
+        generation, CAS the exchange, and resolve the proposal —
+        atomically when a UnitOfWork is configured.
+
+        Inside the transaction the proposal must still be PENDING with
+        this exchange's pending pointer (``transition_status``
+        conditions), the dropped participant must still be DROPPED_OUT
+        (``check_participant_status``), and the exchange ``version`` /
+        ``roster_version`` must match what the freshness check
+        validated. Any drift cancels the whole transaction: no
+        generation write, no activation, no transition."""
+        exchange_id = exchange.exchange_id
+        generation = proposal.plan_generation
+        if generation in self._assignments.list_generations(exchange_id):
+            raise OrphanedGenerationError(
+                f"generation {generation} already stored for "
+                f"exchange {exchange_id!r} but is not the "
+                "active generation; reconciliation required"
+            )
+        updated = replace(
+            exchange,
+            active_generation=generation,
+            version=exchange.version + 1,
+        )
+        uow = self._unit_of_work
+        if uow is None:
+            self._activate(
+                exchange,
+                generation=generation,
+                assignments=proposal.assignments,
+                expected_version=exchange.version,
+                expected_roster_version=exchange.roster_version,
+            )
+            self._proposals.transition_status(
+                exchange_id,
+                proposal.proposal_id,
+                RecoveryProposalStatus.ACTIVATED,
+            )
+            return
+        try:
+            with uow:
+                uow.assignments.replace_generation(
+                    exchange_id, generation, proposal.assignments
+                )
+                uow.exchanges.update(
+                    updated,
+                    expected_version=exchange.version,
+                    expected_roster_version=exchange.roster_version,
+                )
+                uow.proposals.transition_status(
+                    exchange_id,
+                    proposal.proposal_id,
+                    RecoveryProposalStatus.ACTIVATED,
+                )
+                uow.check_participant_status(
+                    exchange_id,
+                    proposal.dropped_participant_id,
+                    ParticipantStatus.DROPPED_OUT,
+                )
+                uow.commit()
+        except (VersionConflictError, ConsistencyError) as exc:
+            raise ConcurrentModificationError(
+                f"exchange {exchange_id!r} changed during recovery "
+                "approval; no changes were persisted"
+            ) from exc
 
     def _require_exchange(self, exchange_id: str) -> Exchange:
         try:
@@ -459,11 +756,7 @@ class RecoveryService:
 
     @staticmethod
     def _require_organizer(exchange: Exchange, actor_user_id: str) -> None:
-        if exchange.organizer_id != actor_user_id:
-            raise UnauthorizedError(
-                f"user {actor_user_id!r} is not the organizer of exchange "
-                f"{exchange.exchange_id!r}"
-            )
+        require_organizer(exchange, actor_user_id)
 
     def _require_recoverable(self, exchange: Exchange) -> None:
         if exchange.active_generation is None:
@@ -482,16 +775,6 @@ class RecoveryService:
     ) -> Participant:
         """Resolve the actor's JOINED participant record — same rule as
         the other services: no organizer bypass, no target IDs."""
-        for p in self._participants.list_by_exchange(exchange_id):
-            if p.user_id == actor_user_id:
-                if p.participation_status is ParticipantStatus.JOINED:
-                    return p
-                raise UnauthorizedError(
-                    f"participant {p.participant_id!r} is "
-                    f"{p.participation_status.value!r} and may not "
-                    "initiate recovery"
-                )
-        raise UnauthorizedError(
-            f"user {actor_user_id!r} is not a participant of exchange "
-            f"{exchange_id!r}"
+        return require_joined_participant(
+            self._participants, exchange_id, actor_user_id
         )

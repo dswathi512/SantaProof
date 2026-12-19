@@ -35,6 +35,7 @@ class Exchange(DomainModel):
     created_at: datetime
     organizer_mode: OrganizerParticipationMode = OrganizerParticipationMode.ORGANIZER_ONLY
     active_generation: int | None = None
+    roster_version: int = 0
 
     def __post_init__(self) -> None:
         require_text(self.exchange_id, "exchange_id")
@@ -59,6 +60,15 @@ class Exchange(DomainModel):
         )
         if self.active_generation is not None:
             require_positive_int(self.active_generation, "active_generation")
+        if (
+            isinstance(self.roster_version, bool)
+            or not isinstance(self.roster_version, int)
+            or self.roster_version < 0
+        ):
+            raise ValueError(
+                f"roster_version must be a non-negative integer, "
+                f"got {self.roster_version!r}"
+            )
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Exchange:
@@ -76,4 +86,5 @@ class Exchange(DomainModel):
                 "organizer_mode", OrganizerParticipationMode.ORGANIZER_ONLY
             ),
             active_generation=data.get("active_generation"),
+            roster_version=data.get("roster_version", 0),
         )

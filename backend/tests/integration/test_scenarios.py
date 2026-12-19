@@ -11,6 +11,7 @@ from models import (
     OrganizerParticipationMode,
     ParticipantStatus,
     RecoveryStatus,
+    Restriction,
     Wishlist,
     WishlistItem,
 )
@@ -147,9 +148,23 @@ def test_b_organizer_player_full_flow(env):
     assert not any("all" in n or "mapping" in n or "list" in n
                    for n in public if n != "get_assigned_recipient_wishlist")
 
-    # restriction reads remain giver-scoped for the organizer-player
-    add_restriction(env, ex, "org", "alice")
-    add_restriction(env, ex, "alice", "bob")
+    # restriction reads remain giver-scoped for the organizer-player.
+    # Post-draw restrictions are service-blocked, so inject at repository
+    # level — this exercises read-scoping, not the write path.
+    env["restrictions"].add(
+        Restriction(
+            exchange_id=ex.exchange_id,
+            giver_id=org_pid,
+            recipient_id=participant_id(env, ex, "alice"),
+        )
+    )
+    env["restrictions"].add(
+        Restriction(
+            exchange_id=ex.exchange_id,
+            giver_id=participant_id(env, ex, "alice"),
+            recipient_id=participant_id(env, ex, "bob"),
+        )
+    )
     org_restrictions = env["participant_service"].list_restrictions(
         ex.exchange_id, actor_user_id="org"
     )

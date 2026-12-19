@@ -93,10 +93,26 @@ def test_enum_values_match_python():
         )
 
 
+# Fields present on the Python model but intentionally absent from the
+# TypeScript API contract. ``Participant.user_id`` is a stable internal
+# identifier that participant-facing HTTP responses never serialize
+# (see ``handlers.api._participant_view``), so the TS interface — which
+# models the wire shape — omits it.
+MODEL_FIELD_EXCLUSIONS = {
+    "Participant": {"user_id"},
+    # ``organizer_id`` is a stable internal user identifier and
+    # ``version``/``roster_version`` are internal concurrency counters —
+    # exchange HTTP responses omit all three (see
+    # ``handlers.api._exchange_view``).
+    "Exchange": {"organizer_id", "version", "roster_version"},
+}
+
+
 def test_interface_fields_match_python_models():
     source = _ts_source()
     for model_name, model_cls in MODEL_CLASSES.items():
-        py_fields = {f.name for f in fields(model_cls)}
+        excluded = MODEL_FIELD_EXCLUSIONS.get(model_name, set())
+        py_fields = {f.name for f in fields(model_cls)} - excluded
         ts_fields = _extract_interface_fields(source, model_name)
         assert ts_fields == py_fields, (
             f"{model_name}: TS-only={sorted(ts_fields - py_fields)} "

@@ -34,6 +34,7 @@ from .errors import (
 from .exchange_service import ExchangeService
 from .participant_service import ParticipantService
 from .recovery_service import RecoveryService
+from .user_service import UserService
 from .wishlist_service import WishlistService
 
 __all__ = [
@@ -64,6 +65,7 @@ __all__ = [
     "StaleProposalError",
     "UnauthorizedError",
     "UserNotFoundError",
+    "UserService",
     "WishlistNotFoundError",
     "WishlistService",
 ]

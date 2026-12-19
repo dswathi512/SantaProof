@@ -39,7 +39,11 @@ class InMemoryExchangeRepository(ExchangeRepository):
                 raise NotFoundError(f"exchange not found: {exchange_id!r}") from None
 
     def update(
-        self, exchange: Exchange, *, expected_version: int | None = None
+        self,
+        exchange: Exchange,
+        *,
+        expected_version: int | None = None,
+        expected_roster_version: int | None = None,
     ) -> None:
         if not isinstance(exchange, Exchange):
             raise TypeError(
@@ -56,6 +60,15 @@ class InMemoryExchangeRepository(ExchangeRepository):
                 raise VersionConflictError(
                     f"exchange {exchange.exchange_id!r} version conflict: "
                     f"expected {expected_version}, stored {stored.version}"
+                )
+            if (
+                expected_roster_version is not None
+                and stored.roster_version != expected_roster_version
+            ):
+                raise VersionConflictError(
+                    f"exchange {exchange.exchange_id!r} roster_version "
+                    f"conflict: expected {expected_roster_version}, "
+                    f"stored {stored.roster_version}"
                 )
             self._exchanges[exchange.exchange_id] = exchange
 

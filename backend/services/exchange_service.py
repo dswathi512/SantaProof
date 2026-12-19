@@ -27,15 +27,16 @@ from repositories import (
     ExchangeRepository,
     NotFoundError,
     ParticipantRepository,
+    UnitOfWork,
     UserRepository,
 )
 
+from ._authz import require_organizer
 from .errors import (
     ExchangeNotAcceptingParticipantsError,
     ExchangeNotFoundError,
     InvalidLifecycleTransitionError,
     InvalidOrganizerModeError,
-    UnauthorizedError,
     UserNotFoundError,
 )
 
@@ -59,10 +60,12 @@ class ExchangeService:
         users: UserRepository,
         exchanges: ExchangeRepository,
         participants: ParticipantRepository,
+        unit_of_work: UnitOfWork | None = None,
     ) -> None:
         self._users = users
         self._exchanges = exchanges
         self._participants = participants
+        self._uow = unit_of_work
 
     # -- creation ---------------------------------------------------------
 
@@ -108,26 +111,55 @@ class ExchangeService:
         self._exchanges.add(exchange)
 
         if organizer_mode is OrganizerParticipationMode.ORGANIZER_AND_PARTICIPANT:
-            self._participants.add(
-                Participant(
-                    participant_id=f"prt-{uuid.uuid4().hex[:12]}",
-                    exchange_id=eid,
-                    user_id=organizer_id,
-                    participation_status=ParticipantStatus.JOINED,
-                    joined_at=exchange.created_at,
-                )
+            organizer_participant = Participant(
+                participant_id=f"prt-{uuid.uuid4().hex[:12]}",
+                exchange_id=eid,
+                user_id=organizer_id,
+                participation_status=ParticipantStatus.JOINED,
+                joined_at=exchange.created_at,
             )
+            if self._uow is not None:
+                self._uow.participants.add(organizer_participant)
+                self._uow.bump_roster_version(eid)
+                self._uow.commit()
+            else:
+                self._participants.add(organizer_participant)
         return exchange
 
     # -- reads --------------------------------------------------------------
 
     def get_exchange(self, exchange_id: str) -> Exchange:
+        """Unscoped read for trusted internal workflows only — NOT
+        exposed through the HTTP handler. Request-facing reads must use
+        ``get_exchange_for_actor``."""
         try:
             return self._exchanges.get(exchange_id)
         except NotFoundError:
             raise ExchangeNotFoundError(
                 f"exchange not found: {exchange_id!r}"
             ) from None
+
+    def get_exchange_for_actor(
+        self, exchange_id: str, *, actor_user_id: str
+    ) -> Exchange:
+        """Actor-aware exchange metadata read.
+
+        The organizer always passes (independent of participant status).
+        A JOINED participant passes; DROPPED_OUT/REMOVED participants,
+        outsiders and unknown IDs all get ``ExchangeNotFoundError`` — a
+        uniform 404 that reveals neither membership nor existence.
+        """
+        exchange = self.get_exchange(exchange_id)
+        if exchange.organizer_id == actor_user_id:
+            return exchange
+        for p in self._participants.list_by_exchange(exchange_id):
+            if p.user_id == actor_user_id:
+                if p.participation_status is ParticipantStatus.JOINED:
+                    return exchange
+                break
+        raise ExchangeNotFoundError(
+            f"exchange not found: {exchange_id!r}"
+        )
 
     def list_exchanges_by_organizer(self, organizer_id: str) -> tuple[Exchange, ...]:
         return self._exchanges.list_by_organizer(organizer_id)
@@ -195,8 +227,4 @@ class ExchangeService:
 
     @staticmethod
     def _require_organizer(exchange: Exchange, actor_user_id: str) -> None:
-        if exchange.organizer_id != actor_user_id:
-            raise UnauthorizedError(
-                f"user {actor_user_id!r} is not the organizer of exchange "
-                f"{exchange.exchange_id!r}"
-            )
+        require_organizer(exchange, actor_user_id)

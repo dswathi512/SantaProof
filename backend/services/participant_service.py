@@ -32,13 +32,16 @@ from repositories import (
     NotFoundError,
     ParticipantRepository,
     RestrictionRepository,
+    UnitOfWork,
     UserRepository,
 )
 
+from ._authz import require_joined_participant, require_roster_access
 from .errors import (
     DuplicateParticipationError,
     ExchangeNotAcceptingParticipantsError,
     ExchangeNotFoundError,
+    InvalidLifecycleTransitionError,
     InvalidParticipantTransitionError,
     InvalidRestrictionError,
     ParticipantNotFoundError,
@@ -55,6 +58,22 @@ _STATUS_TRANSITIONS: dict[ParticipantStatus, frozenset[ParticipantStatus]] = {
     ParticipantStatus.REMOVED: frozenset(),
 }
 
+# Once the exchange reaches a terminal state the roster is frozen:
+# post-draw (CLOSED/COMPLETED) changes must go through RecoveryService,
+# and CANCELLED exchanges permit no roster mutation at all.
+_ROSTER_FROZEN_STATUSES = frozenset(
+    {
+        ExchangeStatus.CLOSED,
+        ExchangeStatus.COMPLETED,
+        ExchangeStatus.CANCELLED,
+    }
+)
+
+# Restrictions may only be declared while the roster is still forming.
+_RESTRICTION_EDITABLE_STATUSES = frozenset(
+    {ExchangeStatus.DRAFT, ExchangeStatus.OPEN}
+)
+
 
 class ParticipantService:
     def __init__(
@@ -64,11 +83,13 @@ class ParticipantService:
         exchanges: ExchangeRepository,
         participants: ParticipantRepository,
         restrictions: RestrictionRepository,
+        unit_of_work: UnitOfWork | None = None,
     ) -> None:
         self._users = users
         self._exchanges = exchanges
         self._participants = participants
         self._restrictions = restrictions
+        self._uow = unit_of_work
 
     # -- reads ---------------------------------------------------------------
 
@@ -78,7 +99,7 @@ class ParticipantService:
         """Roster access: the organizer, or a currently JOINED participant.
         Dropped-out/removed participants and outsiders are denied."""
         exchange = self._require_exchange(exchange_id)
-        self._require_roster_access(exchange, actor_user_id)
+        require_roster_access(exchange, self._participants, actor_user_id)
         return self._participants.list_by_exchange(exchange_id)
 
     def get_participant(
@@ -88,7 +109,7 @@ class ParticipantService:
         Authorization is checked before existence to avoid leaking whether
         a participant_id exists."""
         exchange = self._require_exchange(exchange_id)
-        self._require_roster_access(exchange, actor_user_id)
+        require_roster_access(exchange, self._participants, actor_user_id)
         try:
             return self._participants.get(exchange_id, participant_id)
         except NotFoundError:
@@ -140,7 +161,12 @@ class ParticipantService:
             joined_at=joined_at or datetime.now(UTC),
         )
         try:
-            self._participants.add(participant)
+            if self._uow is not None:
+                self._uow.participants.add(participant)
+                self._uow.bump_roster_version(exchange_id)
+                self._uow.commit()
+            else:
+                self._participants.add(participant)
         except DuplicateError:
             raise DuplicateParticipationError(
                 f"participant ID {pid!r} already exists in exchange "
@@ -184,12 +210,27 @@ class ParticipantService:
                 "only the organizer may mark ANOTHER participant REMOVED; "
                 "use leave_exchange to drop out"
             )
+        if exchange.status in _ROSTER_FROZEN_STATUSES:
+            # Authorization is established first: only an authorized
+            # actor learns the exchange is in a roster-frozen state.
+            raise InvalidLifecycleTransitionError(
+                f"exchange {exchange_id!r} is {exchange.status.value!r}; "
+                "participant status changes are not permitted in this "
+                "exchange state"
+            )
         allowed = _STATUS_TRANSITIONS[participant.participation_status]
         if status not in allowed:
             raise InvalidParticipantTransitionError(
                 f"invalid participant status transition: "
                 f"{participant.participation_status.value!r} -> {status.value!r}"
             )
+        if self._uow is not None:
+            self._uow.participants.update_status(
+                exchange_id, participant_id, status
+            )
+            self._uow.bump_roster_version(exchange_id)
+            self._uow.commit()
+            return self._participants.get(exchange_id, participant_id)
         return self._participants.update_status(exchange_id, participant_id, status)
 
     # -- restrictions -----------------------------------------------------------
@@ -205,8 +246,9 @@ class ParticipantService:
         """Add a directed restriction. The actor must be the giver (a
         participant restricts who THEY cannot buy for). Both participants
         must belong to this exchange; self-restrictions and duplicates are
-        rejected."""
-        self._require_exchange(exchange_id)
+        rejected. Restrictions may only be added while the exchange is
+        DRAFT or OPEN — the roster is fixed once the draw runs."""
+        exchange = self._require_exchange(exchange_id)
         giver = self.get_participant(
             exchange_id, giver_participant_id, actor_user_id=actor_user_id
         )
@@ -219,6 +261,14 @@ class ParticipantService:
                 f"actor {actor_user_id!r} is not giver "
                 f"{giver_participant_id!r}"
             )
+        if exchange.status not in _RESTRICTION_EDITABLE_STATUSES:
+            # Authorization is established first: only an authorized
+            # giver-actor learns the exchange is past the editable
+            # lifecycle window.
+            raise InvalidLifecycleTransitionError(
+                f"exchange {exchange_id!r} is {exchange.status.value!r}; "
+                "restrictions can only be added while DRAFT or OPEN"
+            )
         if giver_participant_id == recipient_participant_id:
             raise InvalidRestrictionError("a participant cannot restrict themself")
         restriction = Restriction(
@@ -227,7 +277,12 @@ class ParticipantService:
             recipient_id=recipient_participant_id,
         )
         try:
-            self._restrictions.add(restriction)
+            if self._uow is not None:
+                self._uow.restrictions.add(restriction)
+                self._uow.bump_roster_version(exchange_id)
+                self._uow.commit()
+            else:
+                self._restrictions.add(restriction)
         except DuplicateError:
             raise InvalidRestrictionError(
                 f"duplicate restriction: {giver_participant_id!r} -> "
@@ -244,9 +299,9 @@ class ParticipantService:
         organizer without a JOINED participant record is denied as well.
         If organizer administration is needed later, expose a separate
         narrowly-scoped method rather than the full list here."""
-        exchange = self._require_exchange(exchange_id)
-        actor_participant = self._require_joined_actor_participant(
-            exchange, actor_user_id
+        self._require_exchange(exchange_id)
+        actor_participant = require_joined_participant(
+            self._participants, exchange_id, actor_user_id
         )
         return tuple(
             r
@@ -263,42 +318,6 @@ class ParticipantService:
             raise ExchangeNotFoundError(
                 f"exchange not found: {exchange_id!r}"
             ) from None
-
-    def _require_roster_access(self, exchange, actor_user_id: str) -> None:
-        """Organizer, or a participant whose status is JOINED, may read the
-        roster. DROPPED_OUT/REMOVED records do not grant access."""
-        if exchange.organizer_id == actor_user_id:
-            return
-        for p in self._participants.list_by_exchange(exchange.exchange_id):
-            if (
-                p.user_id == actor_user_id
-                and p.participation_status is ParticipantStatus.JOINED
-            ):
-                return
-        raise UnauthorizedError(
-            f"user {actor_user_id!r} may not access participants of exchange "
-            f"{exchange.exchange_id!r}"
-        )
-
-    def _require_joined_actor_participant(
-        self, exchange, actor_user_id: str
-    ) -> Participant:
-        """Resolve the actor's JOINED participant record in this exchange.
-        Raises ``UnauthorizedError`` for outsiders, organizers without a
-        participant record, and DROPPED_OUT/REMOVED participants."""
-        for p in self._participants.list_by_exchange(exchange.exchange_id):
-            if p.user_id == actor_user_id:
-                if p.participation_status is ParticipantStatus.JOINED:
-                    return p
-                raise UnauthorizedError(
-                    f"participant {p.participant_id!r} is "
-                    f"{p.participation_status.value!r} and may not access "
-                    "exchange restrictions"
-                )
-        raise UnauthorizedError(
-            f"user {actor_user_id!r} is not a participant of exchange "
-            f"{exchange.exchange_id!r}"
-        )
 
     @staticmethod
     def _require_status_actor(

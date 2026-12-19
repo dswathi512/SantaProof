@@ -448,3 +448,24 @@ def test_nested_wishlist_items_serialize():
     assert len(payload["items"]) == 2
     assert payload["items"][0]["category"] == "kitchen"
     assert Wishlist.from_dict(payload) == wishlist
+
+
+def test_user_email_verified_defaults_false():
+    user = User("usr-1", "a@example.com", "A", NOW)
+    assert user.email_verified is False
+
+
+def test_user_email_verified_roundtrip():
+    user = User("usr-1", "a@example.com", "A", NOW, email_verified=True)
+    assert User.from_dict(user.to_dict()) == user
+
+
+def test_user_from_dict_missing_email_verified_defaults_false():
+    data = User("usr-1", "a@example.com", "A", NOW).to_dict()
+    del data["email_verified"]
+    assert User.from_dict(data).email_verified is False
+
+
+def test_user_email_verified_must_be_bool():
+    with pytest.raises(ValueError):
+        User("usr-1", "a@example.com", "A", NOW, email_verified="yes")

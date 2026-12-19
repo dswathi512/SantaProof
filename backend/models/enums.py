@@ -64,3 +64,16 @@ class PurchaseDisruption(StrEnum):
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
+
+
+class RecoveryProposalStatus(StrEnum):
+    """Lifecycle of a persisted recovery proposal.
+
+    ``PENDING`` is the only non-terminal state; ``ACTIVATED``,
+    ``REJECTED`` and ``STALE`` are retained as audit history.
+    """
+
+    PENDING = "pending"
+    ACTIVATED = "activated"
+    REJECTED = "rejected"
+    STALE = "stale"

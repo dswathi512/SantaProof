@@ -16,16 +16,22 @@ from .interfaces import (
     AssignmentRepository,
     ExchangeRepository,
     GiftProgressRepository,
+    IdentityLinkRepository,
     ParticipantRepository,
+    PendingRecoveryRepository,
     RestrictionRepository,
+    UnitOfWork,
     UserRepository,
     WishlistRepository,
 )
 from .memory.assignments import InMemoryAssignmentRepository
 from .memory.exchanges import InMemoryExchangeRepository
 from .memory.gifts import InMemoryGiftProgressRepository
+from .memory.identity_links import InMemoryIdentityLinkRepository
 from .memory.participants import InMemoryParticipantRepository
+from .memory.proposals import InMemoryPendingRecoveryRepository
 from .memory.restrictions import InMemoryRestrictionRepository
+from .memory.unit_of_work import InMemoryUnitOfWork
 from .memory.users import InMemoryUserRepository
 from .memory.wishlists import InMemoryWishlistRepository
 
@@ -35,17 +41,23 @@ __all__ = [
     "DuplicateError",
     "ExchangeRepository",
     "GiftProgressRepository",
+    "IdentityLinkRepository",
     "InMemoryAssignmentRepository",
     "InMemoryExchangeRepository",
     "InMemoryGiftProgressRepository",
+    "InMemoryIdentityLinkRepository",
     "InMemoryParticipantRepository",
+    "InMemoryPendingRecoveryRepository",
     "InMemoryRestrictionRepository",
+    "InMemoryUnitOfWork",
     "InMemoryUserRepository",
     "InMemoryWishlistRepository",
     "NotFoundError",
     "ParticipantRepository",
+    "PendingRecoveryRepository",
     "RepositoryError",
     "RestrictionRepository",
+    "UnitOfWork",
     "UserRepository",
     "VersionConflictError",
     "WishlistRepository",

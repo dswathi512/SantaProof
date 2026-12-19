@@ -15,13 +15,18 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
+from datetime import datetime
 
 from models import (
     Assignment,
     Exchange,
     GiftProgress,
+    IdentityLink,
     Participant,
     ParticipantStatus,
+    RecoveryProposal,
+    RecoveryProposalStatus,
+    RecoveryProposalSummary,
     Restriction,
     User,
     Wishlist,
@@ -44,6 +49,48 @@ class UserRepository(ABC):
         """Return whether a user with this ID exists."""
 
 
+class IdentityLinkRepository(ABC):
+    """Stores Cognito ``sub`` -> internal ``user_id`` links.
+
+    This is the ONLY mapping between external authenticated identities
+    and internal users. Email is never a key. Both directions are
+    unique: one subject links to one user, one user links to one
+    subject — conflicting links are rejected, never silently merged.
+    """
+
+    @abstractmethod
+    def add(self, link: IdentityLink) -> None:
+        """Store a new link. Raises ``DuplicateError`` if the subject
+        is already linked and ``ConsistencyError`` if the user is
+        already linked to a different subject."""
+
+    @abstractmethod
+    def get_by_subject(self, subject: str) -> IdentityLink:
+        """Return the link for a Cognito subject or raise
+        ``NotFoundError``."""
+
+    @abstractmethod
+    def get_for_user(self, user_id: str) -> IdentityLink:
+        """Return the link for an internal user or raise
+        ``NotFoundError``."""
+
+    @abstractmethod
+    def provision(self, user: User, link: IdentityLink) -> None:
+        """Atomically persist a new ``User`` AND its ``IdentityLink``.
+
+        This is the ONLY write path that may create both records
+        together — it exists so identity provisioning can never leave
+        an orphaned ``User`` (a user with no identity link) or a
+        dangling link (a link to a missing user). Both uniqueness
+        directions are enforced inside the same atomic operation.
+
+        Idempotent for an identical pair: if the user, the subject
+        link and the user link already exist consistently, the call
+        succeeds as a no-op (safe retry). Any other pre-existing
+        conflicting state raises ``ConsistencyError``; a duplicate
+        subject raises ``DuplicateError``."""
+
+
 class ExchangeRepository(ABC):
     """Stores exchanges. Organizer and participant roles are independent:
     this repository never assumes ``organizer_id`` is a participant."""
@@ -58,7 +105,11 @@ class ExchangeRepository(ABC):
 
     @abstractmethod
     def update(
-        self, exchange: Exchange, *, expected_version: int | None = None
+        self,
+        exchange: Exchange,
+        *,
+        expected_version: int | None = None,
+        expected_roster_version: int | None = None,
     ) -> None:
         """Replace a stored exchange. Raises ``NotFoundError`` if the ID is
         unknown. Does not upsert.
@@ -66,7 +117,10 @@ class ExchangeRepository(ABC):
         When ``expected_version`` is given, the update is a compare-and-
         swap: the stored ``version`` must equal it, otherwise
         ``VersionConflictError`` is raised and nothing is written. This is
-        the optimistic-concurrency token for lifecycle mutations."""
+        the optimistic-concurrency token for lifecycle mutations.
+        ``expected_roster_version`` applies the same check to
+        ``roster_version`` — used to prove the recovery-relevant roster
+        did not drift between a freshness check and the commit."""
 
     @abstractmethod
     def list_by_organizer(self, organizer_id: str) -> tuple[Exchange, ...]:
@@ -216,3 +270,163 @@ class GiftProgressRepository(ABC):
     @abstractmethod
     def list_by_exchange(self, exchange_id: str) -> tuple[GiftProgress, ...]:
         """List all gift progress records for an exchange."""
+
+
+class PendingRecoveryRepository(ABC):
+    """Durable store for recovery proposals.
+
+    Proposals are keyed by ``(exchange_id, proposal_id)`` where
+    ``proposal_id`` is attempt-scoped (``r0001``, ``r0002``, ...).
+    A per-exchange ``STATE`` item tracks the single pending pointer and
+    the next attempt number; at most one ``PENDING`` proposal may exist
+    per exchange, enforced by conditional writes — never by service
+    memory.
+
+    Terminal statuses (``ACTIVATED``, ``REJECTED``, ``STALE``) are
+    retained as audit history and are never deleted.
+    """
+
+    @abstractmethod
+    def next_attempt(self, exchange_id: str) -> int:
+        """Return the next attempt number for a new proposal
+        (1 when no STATE item exists yet)."""
+
+    @abstractmethod
+    def create(
+        self, proposal: RecoveryProposal, *, expected_attempt: int
+    ) -> None:
+        """Atomically persist a PENDING proposal, claim the pending slot
+        and advance the attempt counter.
+
+        Fails with ``ConsistencyError`` when a pending proposal already
+        exists for the exchange, the attempt is stale, or the proposal
+        identity already exists. ``expected_attempt`` must equal the
+        value previously returned by ``next_attempt``."""
+
+    @abstractmethod
+    def get_pending(self, exchange_id: str) -> RecoveryProposal:
+        """Return the exchange's PENDING proposal or raise
+        ``NotFoundError`` when none exists."""
+
+    @abstractmethod
+    def get(
+        self, exchange_id: str, proposal_id: str
+    ) -> RecoveryProposal:
+        """Return a proposal by ID or raise ``NotFoundError``."""
+
+    @abstractmethod
+    def list_history(self, exchange_id: str) -> tuple[RecoveryProposalSummary, ...]:
+        """List metadata-only summaries for all proposals of an
+        exchange, ordered by attempt. Terminal records are included —
+        history is never deleted.
+
+        Implementations must NOT decrypt proposal payloads for this
+        method; the returned ``RecoveryProposalSummary`` type carries
+        lifecycle and organizer-safe fields only and cannot be mistaken
+        for a complete ``RecoveryProposal``."""
+
+    @abstractmethod
+    def transition_status(
+        self,
+        exchange_id: str,
+        proposal_id: str,
+        new_status: RecoveryProposalStatus,
+        *,
+        expected_status: RecoveryProposalStatus = RecoveryProposalStatus.PENDING,
+        clear_pending: bool = True,
+        resolved_at: datetime | None = None,
+    ) -> RecoveryProposal:
+        """Conditionally move a proposal ``expected_status`` ->
+        ``new_status`` and return the updated record.
+
+        When ``clear_pending`` is true the STATE pending pointer is
+        cleared in the same atomic operation and must still reference
+        this proposal. Raises ``NotFoundError`` for an unknown proposal
+        and ``ConsistencyError`` when the status or pending-pointer
+        condition fails (concurrent transition, stale proposal, or a
+        pointer belonging to a different proposal)."""
+
+
+class UnitOfWork(ABC):
+    """Coordinates multiple repository mutations as one logical operation.
+
+    Services inject a ``UnitOfWork`` when an operation must span
+    repositories atomically. Mutating calls made through the exposed
+    repository attributes are buffered until ``commit()``; ``abort()``
+    discards them. Read calls pass through to the underlying store
+    immediately.
+
+    Atomicity is implementation-defined:
+
+    - ``InMemoryUnitOfWork`` serializes application-level behavior for
+      tests and local development. It does NOT provide cross-process,
+      multi-instance, or database-level atomicity, and a failure partway
+      through ``commit()`` can leave earlier buffered writes applied.
+      Services must not rely on it for correctness under concurrency.
+    - ``DynamoUnitOfWork`` (later phase) commits a single
+      ``TransactWriteItems`` call, which IS atomic in DynamoDB.
+
+    The exposed attributes are the transactional views — the same
+    repository interfaces, but with writes buffered. ``users`` and
+    ``identity_links`` are intentionally absent: user/identity
+    provisioning is already atomic via ``IdentityLinkRepository.provision``.
+    """
+
+    exchanges: ExchangeRepository
+    participants: ParticipantRepository
+    restrictions: RestrictionRepository
+    wishlists: WishlistRepository
+    assignments: AssignmentRepository
+    gifts: GiftProgressRepository
+    proposals: PendingRecoveryRepository
+
+    @abstractmethod
+    def commit(self) -> None:
+        """Apply all buffered mutations in order.
+
+        On success the buffer is cleared. On failure the exception
+        propagates; whether earlier buffered writes were applied is
+        implementation-defined (see class docstring). Committing an
+        empty buffer is a no-op; committing twice is a no-op."""
+
+    @abstractmethod
+    def abort(self) -> None:
+        """Discard all buffered mutations without applying them.
+        Always safe; aborting an empty buffer is a no-op."""
+
+    @abstractmethod
+    def bump_roster_version(self, exchange_id: str) -> None:
+        """Buffer an increment of ``Exchange.roster_version``.
+
+        Called by services whenever a buffered mutation changes
+        recovery-relevant roster state (participants, restrictions,
+        gift progress). Multiple bumps for the same exchange within one
+        transaction collapse to a single increment. The bump is applied
+        atomically with the other buffered writes on ``commit()``."""
+
+    @abstractmethod
+    def check_participant_status(
+        self,
+        exchange_id: str,
+        participant_id: str,
+        status: ParticipantStatus,
+    ) -> None:
+        """Buffer an assertion that the participant's
+        ``participation_status`` equals ``status``.
+
+        Evaluated against pre-transaction state when the buffered writes
+        commit — the DynamoDB implementation emits a ``ConditionCheck``
+        action inside the same ``TransactWriteItems``. Used by recovery
+        approval to prove the dropped participant is still
+        ``DROPPED_OUT``. Raises ``NotFoundError``/``ConsistencyError``
+        semantics equivalent to a failed condition: the participant
+        missing or in a different status cancels the whole commit."""
+
+    def __enter__(self) -> UnitOfWork:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        if exc_type is None:
+            self.commit()
+        else:
+            self.abort()

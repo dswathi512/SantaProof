@@ -12,12 +12,15 @@ from .enums import (
     ParticipantStatus,
     PrivacyRisk,
     PurchaseDisruption,
+    RecoveryProposalStatus,
     RecoveryStatus,
 )
 from .exchange import Exchange
 from .gift import GiftProgress
+from .identity_link import IdentityLink
 from .participant import Participant
 from .recovery import RecoveryResult
+from .recovery_proposal import RecoveryProposal, RecoveryProposalSummary
 from .restriction import Restriction
 from .user import User
 from .validation import validate_unique_restrictions
@@ -30,11 +33,15 @@ __all__ = [
     "GiftProgress",
     "GiftStatus",
     "GiftTransferability",
+    "IdentityLink",
     "OrganizerParticipationMode",
     "Participant",
     "ParticipantStatus",
     "PrivacyRisk",
     "PurchaseDisruption",
+    "RecoveryProposal",
+    "RecoveryProposalStatus",
+    "RecoveryProposalSummary",
     "RecoveryResult",
     "RecoveryStatus",
     "Restriction",

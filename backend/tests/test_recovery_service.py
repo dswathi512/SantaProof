@@ -14,8 +14,10 @@ from models import (
     ParticipantStatus,
     PrivacyRisk,
     PurchaseDisruption,
+    RecoveryProposalStatus,
     RecoveryResult,
     RecoveryStatus,
+    Restriction,
     User,
 )
 from repositories import (
@@ -23,13 +25,17 @@ from repositories import (
     InMemoryExchangeRepository,
     InMemoryGiftProgressRepository,
     InMemoryParticipantRepository,
+    InMemoryPendingRecoveryRepository,
     InMemoryRestrictionRepository,
+    InMemoryUnitOfWork,
     InMemoryUserRepository,
     InMemoryWishlistRepository,
+    NotFoundError,
 )
 from services import (
     AssignmentService,
     AssignmentsUnavailableError,
+    ConcurrentModificationError,
     ExchangeService,
     NoPendingRecoveryError,
     OrphanedGenerationError,
@@ -64,6 +70,7 @@ def env():
         participants=participants,
         restrictions=restrictions,
     )
+    proposals = InMemoryPendingRecoveryRepository()
     return {
         "users": users,
         "exchanges": exchanges,
@@ -72,6 +79,7 @@ def env():
         "wishlists": wishlists,
         "assignments": assignments,
         "gifts": gifts,
+        "proposals": proposals,
         "exchange_service": exchange_service,
         "participant_service": participant_service,
         "assignment_service": AssignmentService(
@@ -88,6 +96,7 @@ def env():
             assignments=assignments,
             wishlists=wishlists,
             gifts=gifts,
+            proposals=proposals,
         ),
     }
 
@@ -317,11 +326,12 @@ def test_stale_proposal_rejected_on_roster_change(env):
     env["recovery_service"].request_dropout(
         ex.exchange_id, actor_user_id="carol"
     )
-    # organizer removes bob while approval is pending -> signature drift
+    # roster drift while approval is pending -> signature mismatch.
+    # Post-draw status changes are service-blocked, so simulate the
+    # out-of-band drift at repository level.
     bob_pid = pid(env, ex, "bob")
-    env["participant_service"].update_status(
-        ex.exchange_id, bob_pid,
-        ParticipantStatus.REMOVED, actor_user_id="org",
+    env["participants"].update_status(
+        ex.exchange_id, bob_pid, ParticipantStatus.REMOVED
     )
     with pytest.raises(StaleProposalError):
         env["recovery_service"].approve_recovery(
@@ -566,21 +576,16 @@ def test_rejected_proposal_keeps_reads_blocked(env):
 
 def test_no_valid_plan_keeps_reads_blocked(env):
     ex = drawn(env, users=("alice", "bob", "carol", "dave"))
-    svc = env["participant_service"]
     pa = pid(env, ex, "alice")
     pb = pid(env, ex, "bob")
-    svc.add_restriction(
-        ex.exchange_id, actor_user_id="alice",
-        giver_participant_id=pa, recipient_participant_id=pb,
+    # Restrictions post-dating the draw are now service-blocked; inject
+    # them at repository level to simulate inconsistent legacy state.
+    env["restrictions"].add(
+        Restriction(exchange_id=ex.exchange_id, giver_id=pa, recipient_id=pb)
     )
-    svc.add_restriction(
-        ex.exchange_id, actor_user_id="bob",
-        giver_participant_id=pb, recipient_participant_id=pa,
+    env["restrictions"].add(
+        Restriction(exchange_id=ex.exchange_id, giver_id=pb, recipient_id=pa)
     )
-    # restrictions post-date the draw -> engine raises on snapshot
-    # validation; use retry-free path: this scenario is invalid, so
-    # instead verify blocked reads after ANY roster inconsistency by
-    # dropping a participant directly.
     env["participants"].update_status(
         ex.exchange_id, pid(env, ex, "dave"), ParticipantStatus.DROPPED_OUT
     )
@@ -724,3 +729,264 @@ def test_retry_recovery_engine_failure_is_safe(env):
             ex.exchange_id, actor_user_id="org",
             participant_id=carol_pid,
         )
+# --- proposal persistence --------------------------------------------------------
+
+
+def _second_service(env):
+    """A new RecoveryService sharing the same repositories — simulates
+    a fresh Lambda execution environment."""
+    return RecoveryService(
+        exchanges=env["exchanges"],
+        participants=env["participants"],
+        restrictions=env["restrictions"],
+        assignments=env["assignments"],
+        wishlists=env["wishlists"],
+        gifts=env["gifts"],
+        proposals=env["proposals"],
+    )
+
+
+def test_proposal_persisted_in_repository(env):
+    ex, _ = _approval_scenario(env)
+    env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    pending = env["proposals"].get_pending(ex.exchange_id)
+    assert pending.status is RecoveryProposalStatus.PENDING
+    assert pending.attempt == 1
+    assert pending.dropped_participant_id == pid(env, ex, "carol")
+
+
+def test_new_service_instance_sees_pending_proposal(env):
+    ex, _ = _approval_scenario(env)
+    env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    fresh = _second_service(env)
+    result = fresh.approve_recovery(
+        ex.exchange_id, actor_user_id="org"
+    )
+    assert result.status is RecoveryStatus.SUCCESS
+    assert result.generation == 2
+    assert active_gen(env, ex) == 2
+    # pending pointer cleared; proposal is terminal history
+    assert env["proposals"].list_history(ex.exchange_id)[0].status is (
+        RecoveryProposalStatus.ACTIVATED
+    )
+
+
+def test_new_service_instance_rejects_pending_proposal(env):
+    ex, _ = _approval_scenario(env)
+    env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    _second_service(env).reject_recovery(
+        ex.exchange_id, actor_user_id="org"
+    )
+    assert active_gen(env, ex) == 1
+    assert env["proposals"].list_history(ex.exchange_id)[0].status is (
+        RecoveryProposalStatus.REJECTED
+    )
+
+
+def test_new_service_instance_retries_pending_block(env):
+    """A fresh instance still sees the pending proposal and refuses a
+    second dropout until it is resolved."""
+    ex, _ = _approval_scenario(env)
+    env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    fresh = _second_service(env)
+    with pytest.raises(RecoveryPendingError):
+        fresh.request_dropout(ex.exchange_id, actor_user_id="bob")
+# --- atomic dropout via UnitOfWork ----------------------------------------------
+
+
+def _uow_service(env):
+    uow = InMemoryUnitOfWork(
+        exchanges=env["exchanges"],
+        participants=env["participants"],
+        restrictions=env["restrictions"],
+        wishlists=env["wishlists"],
+        assignments=env["assignments"],
+        gifts=env["gifts"],
+        proposals=env["proposals"],
+    )
+    return RecoveryService(
+        exchanges=env["exchanges"],
+        participants=env["participants"],
+        restrictions=env["restrictions"],
+        assignments=env["assignments"],
+        wishlists=env["wishlists"],
+        gifts=env["gifts"],
+        proposals=env["proposals"],
+        unit_of_work=uow,
+    )
+
+
+def test_uow_dropout_with_approval_commits_together(env):
+    ex, _ = _approval_scenario(env)
+    result = _uow_service(env).request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    assert result.status is RecoveryStatus.REQUIRES_APPROVAL
+    dropped = [
+        p for p in env["participants"].list_by_exchange(ex.exchange_id)
+        if p.user_id == "carol"
+    ][0]
+    assert dropped.participation_status is ParticipantStatus.DROPPED_OUT
+    assert env["proposals"].get_pending(ex.exchange_id).status is (
+        RecoveryProposalStatus.PENDING
+    )
+    assert env["exchanges"].get(ex.exchange_id).roster_version == 1
+
+
+def test_uow_dropout_without_approval_activates_and_bumps(env):
+    ex = drawn(env, users=SIX)
+    for u in SIX:
+        gift(env, ex, pid(env, ex, u))
+    result = _uow_service(env).request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    assert result.status is RecoveryStatus.SUCCESS
+    refreshed = env["exchanges"].get(ex.exchange_id)
+    assert refreshed.active_generation == result.generation
+    assert refreshed.roster_version == 1
+
+
+# --- roster_version on proposals (6F.4a) ---------------------------------------
+
+
+def test_dropout_proposal_records_post_dropout_roster_version(env):
+    ex, _ = _approval_scenario(env)
+    env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    pending = env["proposals"].get_pending(ex.exchange_id)
+    # fixture services have no UoW so roster_version stays 0; the
+    # proposal must record the post-dropout revision (0 + 1).
+    assert pending.roster_version == 1
+    assert env["proposals"].list_history(ex.exchange_id)[0].roster_version == 1
+
+
+def test_legacy_proposal_without_roster_version_deserializes(env):
+    from models import RecoveryProposal
+    ex, _ = _approval_scenario(env)
+    env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    pending = env["proposals"].get_pending(ex.exchange_id)
+    data = pending.to_dict()
+    assert data["roster_version"] == 1
+    del data["roster_version"]  # simulate a legacy record
+    legacy = RecoveryProposal.from_dict(data)
+    assert legacy.roster_version is None
+
+
+# --- atomic approval / rejection / retry via UnitOfWork (6F.4c) -----------------
+
+
+def test_uow_approve_activates_and_resolves_proposal(env):
+    ex, _ = _approval_scenario(env)
+    svc = _uow_service(env)
+    svc.request_dropout(ex.exchange_id, actor_user_id="carol")
+    result = svc.approve_recovery(ex.exchange_id, actor_user_id="org")
+    assert result.status is RecoveryStatus.SUCCESS
+    refreshed = env["exchanges"].get(ex.exchange_id)
+    assert refreshed.active_generation == result.generation == 2
+    history = env["proposals"].list_history(ex.exchange_id)
+    assert [h.status for h in history] == [
+        RecoveryProposalStatus.ACTIVATED
+    ]
+    with pytest.raises(NotFoundError):
+        env["proposals"].get_pending(ex.exchange_id)
+
+
+def test_uow_reject_clears_pending_pointer(env):
+    ex, _ = _approval_scenario(env)
+    svc = _uow_service(env)
+    svc.request_dropout(ex.exchange_id, actor_user_id="carol")
+    svc.reject_recovery(ex.exchange_id, actor_user_id="org")
+    history = env["proposals"].list_history(ex.exchange_id)
+    assert [h.status for h in history] == [RecoveryProposalStatus.REJECTED]
+    assert active_gen(env, ex) == 1
+    with pytest.raises(NoPendingRecoveryError):
+        svc.approve_recovery(ex.exchange_id, actor_user_id="org")
+
+
+def test_uow_retry_claims_next_attempt_then_approves(env):
+    ex, _ = _approval_scenario(env)
+    svc = _uow_service(env)
+    svc.request_dropout(ex.exchange_id, actor_user_id="carol")
+    svc.reject_recovery(ex.exchange_id, actor_user_id="org")
+    carol_pid = pid(env, ex, "carol")
+    result = svc.retry_recovery(
+        ex.exchange_id, actor_user_id="org", participant_id=carol_pid
+    )
+    assert result.status is RecoveryStatus.REQUIRES_APPROVAL
+    pending = env["proposals"].get_pending(ex.exchange_id)
+    assert pending.proposal_id == "r0002"
+    assert pending.attempt == 2
+    svc.approve_recovery(ex.exchange_id, actor_user_id="org")
+    assert active_gen(env, ex) == 2
+    assert [h.status for h in env["proposals"].list_history(
+        ex.exchange_id
+    )] == [
+        RecoveryProposalStatus.REJECTED,
+        RecoveryProposalStatus.ACTIVATED,
+    ]
+
+
+def test_uow_approve_fails_on_roster_version_drift(env, monkeypatch):
+    """A roster_version change landing between the service's reads and
+    the commit fails the exchange CAS — approval is rejected and the
+    proposal stays PENDING. (In-memory commit is sequential, so the
+    generation write may already be applied — the documented orphan
+    window; the exchange and proposal must remain untouched.)"""
+    ex, _ = _approval_scenario(env)
+    svc = _uow_service(env)
+    svc.request_dropout(ex.exchange_id, actor_user_id="carol")
+    original = env["assignments"].list_generations
+
+    def spy(exchange_id):
+        cur = env["exchanges"].get(exchange_id)
+        env["exchanges"].update(
+            replace(cur, roster_version=cur.roster_version + 5),
+            expected_version=cur.version,
+        )
+        return original(exchange_id)
+
+    monkeypatch.setattr(env["assignments"], "list_generations", spy)
+    with pytest.raises(ConcurrentModificationError):
+        svc.approve_recovery(ex.exchange_id, actor_user_id="org")
+    refreshed = env["exchanges"].get(ex.exchange_id)
+    assert refreshed.active_generation == 1
+    assert refreshed.version == ex.version
+    pending = env["proposals"].get_pending(ex.exchange_id)
+    assert pending.status is RecoveryProposalStatus.PENDING
+
+
+def test_uow_approve_fails_when_dropped_status_changed(env, monkeypatch):
+    """The buffered participant-status check runs before any buffered
+    write is applied: if the dropped participant is no longer
+    DROPPED_OUT at commit time, the whole approval is rejected and
+    NOTHING is persisted — not even the generation."""
+    ex, _ = _approval_scenario(env)
+    svc = _uow_service(env)
+    svc.request_dropout(ex.exchange_id, actor_user_id="carol")
+    carol_pid = pid(env, ex, "carol")
+    original = env["assignments"].list_generations
+
+    def spy(exchange_id):
+        env["participants"].update_status(
+            exchange_id, carol_pid, ParticipantStatus.JOINED
+        )
+        return original(exchange_id)
+
+    monkeypatch.setattr(env["assignments"], "list_generations", spy)
+    with pytest.raises(ConcurrentModificationError):
+        svc.approve_recovery(ex.exchange_id, actor_user_id="org")
+    assert active_gen(env, ex) == 1
+    assert env["assignments"].list_generations(ex.exchange_id) == (1,)
+    pending = env["proposals"].get_pending(ex.exchange_id)
+    assert pending.status is RecoveryProposalStatus.PENDING

@@ -37,14 +37,17 @@ from models import (
 )
 from repositories import (
     AssignmentRepository,
+    ConsistencyError,
     ExchangeRepository,
     NotFoundError,
     ParticipantRepository,
     RestrictionRepository,
+    UnitOfWork,
     VersionConflictError,
     WishlistRepository,
 )
 
+from ._authz import require_joined_participant, require_organizer
 from .errors import (
     AssignmentsUnavailableError,
     ConcurrentModificationError,
@@ -53,7 +56,6 @@ from .errors import (
     InfeasibleDrawError,
     InvalidLifecycleTransitionError,
     OrphanedGenerationError,
-    UnauthorizedError,
 )
 
 
@@ -69,7 +71,6 @@ class MyAssignment:
     exchange_id: str
     generation: int
     recipient_participant_id: str
-    recipient_user_id: str
 
 
 class AssignmentService:
@@ -81,12 +82,14 @@ class AssignmentService:
         restrictions: RestrictionRepository,
         assignments: AssignmentRepository,
         wishlists: WishlistRepository,
+        unit_of_work: UnitOfWork | None = None,
     ) -> None:
         self._exchanges = exchanges
         self._participants = participants
         self._restrictions = restrictions
         self._assignments = assignments
         self._wishlists = wishlists
+        self._uow = unit_of_work
 
     # -- organizer: initial draw ----------------------------------------------
 
@@ -109,11 +112,7 @@ class AssignmentService:
         accept a user-controlled seed — it is not a product feature.
         """
         exchange = self._require_exchange(exchange_id)
-        if exchange.organizer_id != actor_user_id:
-            raise UnauthorizedError(
-                f"user {actor_user_id!r} is not the organizer of exchange "
-                f"{exchange_id!r}"
-            )
+        require_organizer(exchange, actor_user_id)
         if exchange.status is not ExchangeStatus.OPEN:
             raise InvalidLifecycleTransitionError(
                 f"initial draw requires an OPEN exchange, got "
@@ -165,16 +164,10 @@ class AssignmentService:
             restrictions=restrictions,
         )
 
-        # Atomic whole-generation write — validated bijection only.
-        self._assignments.replace_generation(
-            exchange_id, generation, produced
-        )
-
-        # OPEN -> CLOSED: the draw fixes the roster; existing lifecycle
-        # already forbids further joins and wishlist edits in CLOSED.
-        # expected_version makes this a compare-and-swap on
-        # Exchange.version: if anything else mutated the exchange since
-        # our read, the update is rejected instead of clobbering it.
+        # Atomic whole-generation write + activation. With a UnitOfWork
+        # both land in ONE transaction (DynamoDB: single
+        # TransactWriteItems); without one they remain two writes with
+        # the documented orphan window.
         updated = replace(
             exchange,
             status=ExchangeStatus.CLOSED,
@@ -182,15 +175,31 @@ class AssignmentService:
             version=exchange.version + 1,
         )
         try:
-            self._exchanges.update(
-                updated, expected_version=exchange.version
-            )
-        except VersionConflictError as exc:
+            if self._uow is not None:
+                self._uow.assignments.replace_generation(
+                    exchange_id, generation, produced
+                )
+                self._uow.exchanges.update(
+                    updated, expected_version=exchange.version
+                )
+                self._uow.commit()
+            else:
+                self._assignments.replace_generation(
+                    exchange_id, generation, produced
+                )
+                self._exchanges.update(
+                    updated, expected_version=exchange.version
+                )
+        except (VersionConflictError, ConsistencyError) as exc:
             raise ConcurrentModificationError(
                 f"exchange {exchange_id!r} changed during the draw; "
-                "the exchange update was rejected. If assignments were "
-                "persisted they are now orphaned and require "
-                "reconciliation before any retry"
+                "the exchange update was rejected"
+                + (
+                    ""
+                    if self._uow is not None
+                    else ". If assignments were persisted they are now "
+                    "orphaned and require reconciliation before any retry"
+                )
             ) from exc
         return updated
 
@@ -206,8 +215,8 @@ class AssignmentService:
         outsiders are denied. Never exposes other participants' pairs.
         """
         exchange = self._require_exchange(exchange_id)
-        participant = self._require_joined_participant(
-            exchange_id, actor_user_id
+        participant = require_joined_participant(
+            self._participants, exchange_id, actor_user_id
         )
         assignment = self._active_assignment(exchange, participant)
         if assignment is None:
@@ -219,7 +228,6 @@ class AssignmentService:
             exchange_id=exchange_id,
             generation=exchange.active_generation,
             recipient_participant_id=recipient.participant_id,
-            recipient_user_id=recipient.user_id,
         )
 
     def get_assigned_recipient_wishlist(
@@ -232,8 +240,8 @@ class AssignmentService:
         and returns ``None`` when no assignment or no wishlist exists.
         """
         exchange = self._require_exchange(exchange_id)
-        participant = self._require_joined_participant(
-            exchange_id, actor_user_id
+        participant = require_joined_participant(
+            self._participants, exchange_id, actor_user_id
         )
         assignment = self._active_assignment(exchange, participant)
         if assignment is None:
@@ -298,23 +306,3 @@ class AssignmentService:
             raise ExchangeNotFoundError(
                 f"exchange not found: {exchange_id!r}"
             ) from None
-
-    def _require_joined_participant(
-        self, exchange_id: str, actor_user_id: str
-    ) -> Participant:
-        """Resolve the actor's JOINED participant record. The organizer
-        gets no bypass — ORGANIZER_ONLY creators have no record and are
-        denied; organizer-players are normal participants."""
-        for p in self._participants.list_by_exchange(exchange_id):
-            if p.user_id == actor_user_id:
-                if p.participation_status is ParticipantStatus.JOINED:
-                    return p
-                raise UnauthorizedError(
-                    f"participant {p.participant_id!r} is "
-                    f"{p.participation_status.value!r} and may not access "
-                    "assignments"
-                )
-        raise UnauthorizedError(
-            f"user {actor_user_id!r} is not a participant of exchange "
-            f"{exchange_id!r}"
-        )

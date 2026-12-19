@@ -326,13 +326,13 @@ def test_get_my_assignment_returns_only_own(env):
         ex.exchange_id, 1, alice_pid
     )
     assert mine.recipient_participant_id == stored.recipient_id
-    assert mine.recipient_user_id == stored.recipient_id or True
     assert mine.generation == 1
-    # DTO exposes no mapping and no giver field
+    # DTO exposes no mapping, no giver field, and no stable user IDs
     assert not hasattr(mine, "giver_id")
+    assert not hasattr(mine, "recipient_user_id")
     assert set(type(mine).__dataclass_fields__) == {
         "exchange_id", "generation",
-        "recipient_participant_id", "recipient_user_id",
+        "recipient_participant_id",
     }
 
 
@@ -352,13 +352,15 @@ def test_assignment_access_denied(env):
         svc.get_my_assignment(ex.exchange_id, actor_user_id="carol")
     with pytest.raises(UnauthorizedError):
         svc.get_my_assignment(ex.exchange_id, actor_user_id="org")
-    # dropped participant denied even though assignment exists
+    # dropped participant denied even though assignment exists —
+    # simulate the post-draw DROPPED_OUT state at repository level
+    # (the service path is RecoveryService.request_dropout).
     p = [
         p for p in env["participants"].list_by_exchange(ex.exchange_id)
         if p.user_id == "alice"
     ][0]
-    env["participant_service"].leave_exchange(
-        ex.exchange_id, p.participant_id, actor_user_id="alice"
+    env["participants"].update_status(
+        ex.exchange_id, p.participant_id, ParticipantStatus.DROPPED_OUT
     )
     with pytest.raises(UnauthorizedError):
         svc.get_my_assignment(ex.exchange_id, actor_user_id="alice")
@@ -486,7 +488,7 @@ def test_dto_has_no_mapping_fields(env):
     fields = {f for f in MyAssignment.__dataclass_fields__}
     assert fields == {
         "exchange_id", "generation",
-        "recipient_participant_id", "recipient_user_id",
+        "recipient_participant_id",
     }
 
 
@@ -633,3 +635,55 @@ def test_reads_never_fall_back_to_newest_generation(env):
     after = svc.get_my_assignment(ex.exchange_id, actor_user_id="alice")
     assert after.generation == 1
     assert after.recipient_participant_id == gen1.recipient_participant_id
+
+
+# --- atomic draw via UnitOfWork -------------------------------------------------
+
+
+def _uow_service(env):
+    from repositories import (
+        InMemoryGiftProgressRepository,
+        InMemoryPendingRecoveryRepository,
+        InMemoryUnitOfWork,
+    )
+
+    uow = InMemoryUnitOfWork(
+        exchanges=env["exchanges"],
+        participants=env["participants"],
+        restrictions=env["restrictions"],
+        wishlists=env["wishlists"],
+        assignments=env["assignments"],
+        gifts=InMemoryGiftProgressRepository(),
+        proposals=InMemoryPendingRecoveryRepository(),
+    )
+    return AssignmentService(
+        exchanges=env["exchanges"],
+        participants=env["participants"],
+        restrictions=env["restrictions"],
+        assignments=env["assignments"],
+        wishlists=env["wishlists"],
+        unit_of_work=uow,
+    )
+
+
+def test_draw_via_unit_of_work_success(env):
+
+    svc = _uow_service(env)
+    ex = open_exchange(env)
+    join(env, ex, "alice")
+    join(env, ex, "bob")
+    svc.run_initial_draw(ex.exchange_id, actor_user_id="org", seed=1)
+    stored = env["exchanges"].get(ex.exchange_id)
+    assert stored.status is ExchangeStatus.CLOSED
+    assert stored.active_generation == 1
+    assert len(env["assignments"].get_generation(ex.exchange_id, 1)) == 2
+
+
+def test_draw_via_unit_of_work_repeat_rejected(env):
+    svc = _uow_service(env)
+    ex = open_exchange(env)
+    join(env, ex, "alice")
+    join(env, ex, "bob")
+    svc.run_initial_draw(ex.exchange_id, actor_user_id="org", seed=1)
+    with pytest.raises(InvalidLifecycleTransitionError):
+        svc.run_initial_draw(ex.exchange_id, actor_user_id="org", seed=1)

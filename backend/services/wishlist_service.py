@@ -22,8 +22,6 @@ from typing import Any
 
 from models import (
     ExchangeStatus,
-    Participant,
-    ParticipantStatus,
     Wishlist,
     WishlistItem,
 )
@@ -34,6 +32,7 @@ from repositories import (
     WishlistRepository,
 )
 
+from ._authz import require_joined_participant
 from .errors import (
     ExchangeNotFoundError,
     InvalidWishlistError,
@@ -75,8 +74,8 @@ class WishlistService:
         DRAFT or OPEN. ``items`` may contain ``WishlistItem`` instances or
         plain dicts matching the model fields."""
         exchange = self._require_exchange(exchange_id)
-        participant = self._require_actor_participant(
-            exchange_id, actor_user_id
+        participant = require_joined_participant(
+            self._participants, exchange_id, actor_user_id
         )
         if exchange.status not in _EDITABLE_STATUSES:
             raise UnauthorizedError(
@@ -114,8 +113,8 @@ class WishlistService:
         OPEN or CLOSED. There is intentionally no variant that accepts a
         target participant ID."""
         exchange = self._require_exchange(exchange_id)
-        participant = self._require_actor_participant(
-            exchange_id, actor_user_id
+        participant = require_joined_participant(
+            self._participants, exchange_id, actor_user_id
         )
         if exchange.status not in _READABLE_STATUSES:
             raise UnauthorizedError(
@@ -136,8 +135,8 @@ class WishlistService:
         ``create_or_update_wishlist``. Raises ``WishlistNotFoundError``
         when no wishlist exists."""
         exchange = self._require_exchange(exchange_id)
-        participant = self._require_actor_participant(
-            exchange_id, actor_user_id
+        participant = require_joined_participant(
+            self._participants, exchange_id, actor_user_id
         )
         if exchange.status not in _EDITABLE_STATUSES:
             raise UnauthorizedError(
@@ -152,8 +151,6 @@ class WishlistService:
                 f"in exchange {exchange_id!r}"
             ) from None
 
-    # -- internals --------------------------------------------------------------
-
     def _require_exchange(self, exchange_id: str):
         try:
             return self._exchanges.get(exchange_id)
@@ -162,25 +159,4 @@ class WishlistService:
                 f"exchange not found: {exchange_id!r}"
             ) from None
 
-    def _require_actor_participant(
-        self, exchange_id: str, actor_user_id: str
-    ) -> Participant:
-        """Resolve the actor's participant record; must be JOINED.
-
-        The organizer gets no bypass: an ORGANIZER_ONLY creator has no
-        participant record and is denied, while an organizer-player is
-        treated like any other participant (their own wishlist only).
-        """
-        for p in self._participants.list_by_exchange(exchange_id):
-            if p.user_id == actor_user_id:
-                if p.participation_status is ParticipantStatus.JOINED:
-                    return p
-                raise UnauthorizedError(
-                    f"participant {p.participant_id!r} is "
-                    f"{p.participation_status.value!r} and may not access "
-                    "wishlists"
-                )
-        raise UnauthorizedError(
-            f"user {actor_user_id!r} is not a participant of exchange "
-            f"{exchange_id!r}"
-        )
+    # -- internals --------------------------------------------------------------

@@ -3,13 +3,17 @@ name = "santaproof-backend"
 version = "0.1.0"
 description = "SantaProof backend — privacy-preserving Secret Santa"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "boto3>=1.34",
+    "cryptography>=42",
+]
 
 [dependency-groups]
 dev = [
     "pytest>=8.3",
     "pytest-cov>=6.0",
     "ruff>=0.8",
+    "moto[dynamodb,kms]>=5.0",
 ]
 
 [build-system]
@@ -17,7 +21,20 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["handlers", "matching", "recovery", "services", "repositories", "models"]
+packages = [
+    "auth",
+    "handlers",
+    "matching",
+    "models",
+    "recovery",
+    "repositories",
+    "security",
+    "services",
+]
+# bootstrap.py is the composition root the Lambda entry point imports;
+# it is a top-level module, not a package.
+[tool.hatch.build.targets.wheel.force-include]
+"bootstrap.py" = "bootstrap.py"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

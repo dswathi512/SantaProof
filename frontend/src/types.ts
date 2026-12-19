@@ -34,17 +34,16 @@ export interface User {
   email: string;
   display_name: string;
   created_at: string;
+  email_verified: boolean;
 }
 
 export interface Exchange {
   exchange_id: string;
-  organizer_id: string;
   name: string;
   budget_amount: number;
   currency: string;
   exchange_date: string;
   status: ExchangeStatus;
-  version: number;
   created_at: string;
   organizer_mode: OrganizerParticipationMode;
   active_generation: number | null;
@@ -53,7 +52,6 @@ export interface Exchange {
 export interface Participant {
   participant_id: string;
   exchange_id: string;
-  user_id: string;
   participation_status: ParticipantStatus;
   joined_at: string;
 }
