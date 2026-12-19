@@ -359,6 +359,16 @@ Resources:
             Path: /health
             Method: GET
             # No Auth — public liveness route (matches backend contract).
+        Options:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref SantaProofApi
+            Path: /{proxy+}
+            Method: OPTIONS
+            # No Auth — public. CORS preflight must bypass the JWT
+            # authorizer; Lambda's OPTIONS handler answers it
+            # (handlers/api.py). Omitting Auth leaves the route
+            # unauthenticated (no DefaultAuthorizer is configured).
     Metadata:
       BuildMethod: makefile
 
