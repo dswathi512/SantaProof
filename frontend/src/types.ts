@@ -96,6 +96,14 @@ export interface GiftProgress {
   personalized: boolean | null;
 }
 
+/** Participant-safe view of the caller's OWN assignment — the only
+ *  assignment shape the API exposes. No giver id, no full mapping. */
+export interface MyAssignment {
+  exchange_id: string;
+  generation: number;
+  recipient_participant_id: string;
+}
+
 export interface RecoveryResult {
   status: RecoveryStatus;
   generation: number;

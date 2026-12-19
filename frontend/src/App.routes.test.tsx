@@ -20,6 +20,27 @@ const cognito = vi.hoisted(() => ({
 const endpoints = vi.hoisted(() => ({
   getMe: vi.fn(),
   provisionUser: vi.fn(),
+  // Phase 8B–8D page dependencies — safe defaults for route tests.
+  listMyExchanges: vi.fn().mockResolvedValue([]),
+  joinExchange: vi.fn(),
+  getExchange: vi.fn(),
+  createExchange: vi.fn(),
+  updateExchangeSettings: vi.fn(),
+  transitionExchange: vi.fn(),
+  runDraw: vi.fn(),
+  listParticipants: vi.fn().mockResolvedValue([]),
+  updateParticipantStatus: vi.fn(),
+  listRestrictions: vi.fn().mockResolvedValue([]),
+  addRestriction: vi.fn(),
+  getMyWishlist: vi.fn().mockResolvedValue(null),
+  putMyWishlist: vi.fn(),
+  deleteMyWishlist: vi.fn(),
+  getMyAssignment: vi.fn().mockResolvedValue(null),
+  getAssignedWishlist: vi.fn().mockResolvedValue(null),
+  requestDropout: vi.fn(),
+  approveRecovery: vi.fn(),
+  rejectRecovery: vi.fn(),
+  retryRecovery: vi.fn(),
 }));
 
 vi.mock('./auth/cognito', () => cognito);
@@ -77,9 +98,68 @@ describe('route guards', () => {
     setPath('/app');
     render(<App />);
     expect(
-      await screen.findByRole('heading', { name: /welcome, alice/i }),
+      await screen.findByRole('heading', { name: /your exchanges/i }),
     ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/app');
+  });
+
+  it('reaches the create-exchange and reveal routes when provisioned', async () => {
+    cognito.getAuthUser.mockResolvedValue(authedUser);
+    cognito.getAccessToken.mockResolvedValue('tok');
+    endpoints.getMe.mockResolvedValue(profile);
+    endpoints.getExchange.mockResolvedValue({
+      exchange_id: 'ex-1',
+      name: 'Family Christmas',
+      budget_amount: 50,
+      currency: 'USD',
+      exchange_date: '2025-12-25',
+      status: 'closed',
+      created_at: '2025-11-01T00:00:00Z',
+      organizer_mode: 'organizer_only',
+      active_generation: 1,
+    });
+    endpoints.getMyAssignment.mockResolvedValue({
+      exchange_id: 'ex-1',
+      generation: 1,
+      recipient_participant_id: 'prt-xyz',
+    });
+
+    setPath('/app/exchanges/new');
+    render(<App />);
+    expect(
+      await screen.findByRole('heading', {
+        name: /plan something magical/i,
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it('reaches the assignment reveal route when provisioned', async () => {
+    cognito.getAuthUser.mockResolvedValue(authedUser);
+    cognito.getAccessToken.mockResolvedValue('tok');
+    endpoints.getMe.mockResolvedValue(profile);
+    endpoints.getExchange.mockResolvedValue({
+      exchange_id: 'ex-1',
+      name: 'Family Christmas',
+      budget_amount: 50,
+      currency: 'USD',
+      exchange_date: '2025-12-25',
+      status: 'closed',
+      created_at: '2025-11-01T00:00:00Z',
+      organizer_mode: 'organizer_only',
+      active_generation: 1,
+    });
+    endpoints.getMyAssignment.mockResolvedValue({
+      exchange_id: 'ex-1',
+      generation: 1,
+      recipient_participant_id: 'prt-xyz',
+    });
+
+    setPath('/app/exchanges/ex-1/reveal');
+    render(<App />);
+    expect(
+      await screen.findByText(/christmas surprise is ready/i),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/app/exchanges/ex-1/reveal');
   });
 
   it('redirects signed-in users away from /sign-in', async () => {

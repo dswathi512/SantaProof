@@ -1,6 +1,12 @@
 /** Shared class strings for button-styled links and buttons. */
 
-export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'cream';
+export type ButtonVariant =
+  | 'primary'
+  | 'secondary'
+  | 'ghost'
+  | 'cream'
+  | 'danger'
+  | 'outline';
 
 const base =
   'inline-flex items-center justify-center gap-2 rounded-xl px-5 py-2.5 ' +
@@ -22,6 +28,12 @@ const variants: Record<ButtonVariant, string> = {
   // Cream button on dark sections
   cream:
     'bg-ivory text-burgundy shadow-card hover:bg-cream hover:shadow-lift',
+  // Destructive action (remove/cancel)
+  danger:
+    'bg-softred text-ivory shadow-card hover:bg-burgundy-deep hover:shadow-lift',
+  // Outlined on light backgrounds
+  outline:
+    'border-2 border-burgundy/30 bg-transparent text-burgundy hover:border-burgundy hover:bg-cream/60',
 };
 
 export function buttonClass(

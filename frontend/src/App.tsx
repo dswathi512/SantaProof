@@ -4,6 +4,12 @@ import type { ReactNode } from 'react';
 import { AuthProvider, useAuth } from './auth';
 import { GiftBox } from './components/decor';
 import AppPage from './pages/AppPage';
+import AssignmentPage from './pages/AssignmentPage';
+import CreateExchangePage from './pages/CreateExchangePage';
+import DashboardPage from './pages/DashboardPage';
+import ExchangeDetailPage from './pages/ExchangeDetailPage';
+import RecoveryPage from './pages/RecoveryPage';
+import WishlistPage from './pages/WishlistPage';
 import LandingPage from './pages/LandingPage';
 import SignInPage from './pages/SignInPage';
 import SignUpPage from './pages/SignUpPage';
@@ -131,7 +137,23 @@ export default function App() {
                 <AppPage />
               </RequireAuth>
             }
-          />
+          >
+            <Route index element={<DashboardPage />} />
+            <Route path="exchanges/new" element={<CreateExchangePage />} />
+            <Route path="exchanges/:exchangeId" element={<ExchangeDetailPage />} />
+            <Route
+              path="exchanges/:exchangeId/wishlist"
+              element={<WishlistPage />}
+            />
+            <Route
+              path="exchanges/:exchangeId/reveal"
+              element={<AssignmentPage />}
+            />
+            <Route
+              path="exchanges/:exchangeId/recovery"
+              element={<RecoveryPage />}
+            />
+          </Route>
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </BrowserRouter>

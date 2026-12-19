@@ -154,6 +154,25 @@ export default function LandingPage() {
             </Link>
           </div>
         </nav>
+        {/* Compact mobile nav — section anchors hidden from the main row */}
+        <nav
+          className="flex items-center justify-center gap-6 border-t border-cream/10 py-2 md:hidden"
+          aria-label="Page sections"
+        >
+          {[
+            { label: 'How It Works', href: '#how-it-works' },
+            { label: 'Features', href: '#features' },
+            { label: 'Privacy', href: '#privacy' },
+          ].map(({ label, href }) => (
+            <a
+              key={label}
+              href={href}
+              className="font-body text-xs font-bold text-cream/90"
+            >
+              {label}
+            </a>
+          ))}
+        </nav>
       </header>
 
       {/* ---------------- Hero ---------------- */}
@@ -331,10 +350,14 @@ export default function LandingPage() {
               </p>
             </div>
             <nav aria-label="Footer" className="flex flex-wrap justify-center gap-x-8 gap-y-3">
-              {['About', 'How It Works', 'Privacy', 'Contact'].map((label) => (
+              {[
+                { label: 'How It Works', href: '#how-it-works' },
+                { label: 'Features', href: '#features' },
+                { label: 'Privacy', href: '#privacy' },
+              ].map(({ label, href }) => (
                 <a
                   key={label}
-                  href="#"
+                  href={href}
                   className="font-body text-sm font-bold text-cream/80 transition-colors hover:text-gold"
                 >
                   {label}
