@@ -308,48 +308,44 @@ Resources:
         # repositories use (Get/Put/Update/Delete/Query/TransactWrite)
         # on the nine SantaProof tables and their indexes — no Scan,
         # no BatchGet, no wildcard tables.
-        - PolicyName: SantaProofDynamoDBAccess
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - dynamodb:GetItem
-                  - dynamodb:PutItem
-                  - dynamodb:UpdateItem
-                  - dynamodb:DeleteItem
-                  - dynamodb:Query
-                  - dynamodb:TransactWriteItems
-                Resource:
-                  - !GetAtt UsersTable.Arn
-                  - !Sub ${UsersTable.Arn}/index/*
-                  - !GetAtt ExchangesTable.Arn
-                  - !Sub ${ExchangesTable.Arn}/index/*
-                  - !GetAtt ParticipantsTable.Arn
-                  - !Sub ${ParticipantsTable.Arn}/index/*
-                  - !GetAtt RestrictionsTable.Arn
-                  - !Sub ${RestrictionsTable.Arn}/index/*
-                  - !GetAtt WishlistsTable.Arn
-                  - !Sub ${WishlistsTable.Arn}/index/*
-                  - !GetAtt GiftProgressTable.Arn
-                  - !Sub ${GiftProgressTable.Arn}/index/*
-                  - !GetAtt AssignmentsTable.Arn
-                  - !Sub ${AssignmentsTable.Arn}/index/*
-                  - !GetAtt RecoveryProposalsTable.Arn
-                  - !Sub ${RecoveryProposalsTable.Arn}/index/*
-                  - !GetAtt IdentityLinksTable.Arn
-                  - !Sub ${IdentityLinksTable.Arn}/index/*
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:Query
+                - dynamodb:TransactWriteItems
+              Resource:
+                - !GetAtt UsersTable.Arn
+                - !Sub ${UsersTable.Arn}/index/*
+                - !GetAtt ExchangesTable.Arn
+                - !Sub ${ExchangesTable.Arn}/index/*
+                - !GetAtt ParticipantsTable.Arn
+                - !Sub ${ParticipantsTable.Arn}/index/*
+                - !GetAtt RestrictionsTable.Arn
+                - !Sub ${RestrictionsTable.Arn}/index/*
+                - !GetAtt WishlistsTable.Arn
+                - !Sub ${WishlistsTable.Arn}/index/*
+                - !GetAtt GiftProgressTable.Arn
+                - !Sub ${GiftProgressTable.Arn}/index/*
+                - !GetAtt AssignmentsTable.Arn
+                - !Sub ${AssignmentsTable.Arn}/index/*
+                - !GetAtt RecoveryProposalsTable.Arn
+                - !Sub ${RecoveryProposalsTable.Arn}/index/*
+                - !GetAtt IdentityLinksTable.Arn
+                - !Sub ${IdentityLinksTable.Arn}/index/*
         # Envelope cipher needs GenerateDataKey (encrypt) + Decrypt
         # (decrypt) on the SantaProof KMS key only.
-        - PolicyName: SantaProofKmsEnvelopeAccess
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - kms:GenerateDataKey
-                  - kms:Decrypt
-                Resource: !GetAtt SantaProofKmsKey.Arn
+        - Version: '2012-10-17'
+          Statement:
+            - Effect: Allow
+              Action:
+                - kms:GenerateDataKey
+                - kms:Decrypt
+              Resource: !GetAtt SantaProofKmsKey.Arn
       Events:
         Proxy:
           Type: HttpApi
