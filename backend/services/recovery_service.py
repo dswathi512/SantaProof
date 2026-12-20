@@ -37,6 +37,7 @@ from models import (
     ExchangeStatus,
     GiftProgress,
     Participant,
+    ParticipantRecoveryOutcome,
     ParticipantStatus,
     RecoveryProposal,
     RecoveryProposalStatus,
@@ -52,6 +53,7 @@ from repositories import (
     ExchangeRepository,
     GiftProgressRepository,
     NotFoundError,
+    NotificationRepository,
     ParticipantRepository,
     PendingRecoveryRepository,
     RestrictionRepository,
@@ -63,6 +65,7 @@ from repositories.dynamodb.proposals import proposal_id_for_attempt
 from repositories.dynamodb.unit_of_work import ConsistencyError
 
 from ._authz import require_joined_participant, require_organizer
+from ._notify import announce_assignment_changes
 from .errors import (
     ConcurrentModificationError,
     ExchangeNotFoundError,
@@ -151,6 +154,7 @@ class RecoveryService:
         gifts: GiftProgressRepository,
         proposals: PendingRecoveryRepository,
         unit_of_work: UnitOfWork | None = None,
+        notifications: NotificationRepository | None = None,
     ) -> None:
         self._exchanges = exchanges
         self._participants = participants
@@ -160,6 +164,7 @@ class RecoveryService:
         self._gifts = gifts
         self._proposals = proposals
         self._unit_of_work = unit_of_work
+        self._notifications = notifications
 
     # -- participant-facing ----------------------------------------------------
 
@@ -169,14 +174,16 @@ class RecoveryService:
         *,
         actor_user_id: str,
         seed: int | None = None,
-    ) -> RecoveryResult:
+    ) -> ParticipantRecoveryOutcome:
         """Drop out and recover. Participant-facing: the actor's own
         JOINED record is resolved internally; no target ID is accepted.
 
         The participant is marked DROPPED_OUT even when no valid plan
-        exists — the dropout itself always stands. Returns an
-        organizer-safe ``RecoveryResult`` (no mapping). ``seed`` is for
-        deterministic tests only; the HTTP layer must not accept it.
+        exists — the dropout itself always stands. Returns a
+        ``ParticipantRecoveryOutcome`` — status and generation only,
+        never recovery diagnostics (those stay organizer-only on
+        ``RecoveryResult``). ``seed`` is for deterministic tests only;
+        the HTTP layer must not accept it.
         """
         exchange = self._require_exchange(exchange_id)
         participant = self._require_joined_participant(
@@ -214,7 +221,10 @@ class RecoveryService:
                 exchange_id, participant.participant_id,
                 ParticipantStatus.DROPPED_OUT,
             )
-            return failure.result
+            return ParticipantRecoveryOutcome(
+                status=failure.result.status,
+                generation=failure.result.generation,
+            )
         except (TypeError, ValueError, InvalidMatchingError) as exc:
             raise RecoveryComputationError(
                 f"recovery could not be computed for exchange "
@@ -231,21 +241,24 @@ class RecoveryService:
         signature = _roster_signature(post_drop, restrictions, gifts)
 
         if plan.requires_organizer_approval:
-            return self._commit_dropout(
+            result = self._commit_dropout(
                 exchange=exchange,
                 participant_id=participant.participant_id,
                 generation=generation,
                 roster_signature=signature,
                 plan=plan,
             )
-
-        self._commit_activation(
-            exchange=exchange,
-            participant_id=participant.participant_id,
-            generation=plan.generation,
-            assignments=plan.assignments,
+        else:
+            self._commit_activation(
+                exchange=exchange,
+                participant_id=participant.participant_id,
+                generation=plan.generation,
+                assignments=plan.assignments,
+            )
+            result = _plan_result(plan)
+        return ParticipantRecoveryOutcome(
+            status=result.status, generation=result.generation
         )
-        return _plan_result(plan)
 
     # -- organizer-facing --------------------------------------------------------
 
@@ -391,6 +404,50 @@ class RecoveryService:
             bump_roster=False,
         )
         return _plan_result(plan)
+
+    # -- organizer-facing proposal visibility -------------------------------------
+
+    def get_proposal_status(
+        self, exchange_id: str, *, actor_user_id: str
+    ) -> dict:
+        """Organizer-safe view of recovery proposal state.
+
+        Returns ``{"pending": <summary>|None, "history": [...]}``.
+        Both entries are metadata-only projections — proposal IDs,
+        lifecycle status, timestamps and the organizer-safe
+        ``RecoveryResult``. Assignment mappings, roster signatures and
+        plan internals are NEVER included. Participants are denied:
+        proposal data is organizer-only."""
+        exchange = self._require_exchange(exchange_id)
+        self._require_organizer(exchange, actor_user_id)
+
+        pending = None
+        try:
+            proposal = self._proposals.get_pending(exchange_id)
+        except NotFoundError:
+            pass
+        else:
+            pending = {
+                "proposal_id": proposal.proposal_id,
+                "attempt": proposal.attempt,
+                "status": proposal.status.value,
+                "dropped_participant_id": proposal.dropped_participant_id,
+                "base_generation": proposal.base_generation,
+                "plan_generation": proposal.plan_generation,
+                "changed_count": proposal.changed_count,
+                "privacy_risk": proposal.privacy_risk.value,
+                "purchase_disruption": proposal.purchase_disruption.value,
+                "requires_organizer_approval": (
+                    proposal.requires_organizer_approval
+                ),
+                "result": proposal.result.to_dict(),
+                "created_at": proposal.created_at.isoformat(),
+            }
+
+        history = [
+            s.to_dict() for s in self._proposals.list_history(exchange_id)
+        ]
+        return {"pending": pending, "history": history}
 
     # -- internals ---------------------------------------------------------------
 
@@ -646,6 +703,7 @@ class RecoveryService:
                 expected_version=expected,
                 expected_roster_version=exchange.roster_version,
             )
+            self._announce(exchange_id, exchange.active_generation, assignments)
             return
         updated = replace(
             exchange,
@@ -676,6 +734,7 @@ class RecoveryService:
                 f"exchange {exchange_id!r} changed during recovery "
                 "activation; no changes were persisted"
             ) from exc
+        self._announce(exchange_id, exchange.active_generation, assignments)
 
     def _commit_approval(
         self, exchange: Exchange, proposal: RecoveryProposal
@@ -718,6 +777,9 @@ class RecoveryService:
                 proposal.proposal_id,
                 RecoveryProposalStatus.ACTIVATED,
             )
+            self._announce(
+                exchange_id, proposal.base_generation, proposal.assignments
+            )
             return
         try:
             with uow:
@@ -745,6 +807,28 @@ class RecoveryService:
                 f"exchange {exchange_id!r} changed during recovery "
                 "approval; no changes were persisted"
             ) from exc
+        self._announce(
+            exchange_id, proposal.base_generation, proposal.assignments
+        )
+
+    def _announce(
+        self,
+        exchange_id: str,
+        previous_generation: int,
+        new_assignments: tuple,
+    ) -> None:
+        """Post-commit participant alerts — only after the activation
+        has succeeded. No-op when notifications are not wired."""
+        if self._notifications is None:
+            return
+        announce_assignment_changes(
+            notifications=self._notifications,
+            participants=self._participants,
+            assignments=self._assignments,
+            exchange_id=exchange_id,
+            previous_generation=previous_generation,
+            new_assignments=new_assignments,
+        )
 
     def _require_exchange(self, exchange_id: str) -> Exchange:
         try:

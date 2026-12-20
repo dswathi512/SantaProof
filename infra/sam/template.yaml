@@ -164,6 +164,16 @@ Resources:
           AttributeType: S
         - AttributeName: participant_id
           AttributeType: S
+        - AttributeName: user_id
+          AttributeType: S
+      GlobalSecondaryIndexes:
+        # "My joined exchanges" lookups — HASH user_id, no table scans.
+        - IndexName: UserIdIndex
+          KeySchema:
+            - AttributeName: user_id
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
 
   RestrictionsTable:
     Type: AWS::DynamoDB::Table
@@ -281,6 +291,26 @@ Resources:
         - AttributeName: link_key
           AttributeType: S
 
+  NotificationsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      TableName: !Sub ${TablePrefix}Notifications
+      KeySchema:
+        - AttributeName: user_id
+          KeyType: HASH
+        - AttributeName: notification_id
+          KeyType: RANGE
+      AttributeDefinitions:
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: notification_id
+          AttributeType: S
+
   # ------------------------------------------------------------------
   # Lambda — single function serving the whole HTTP API
   # ------------------------------------------------------------------
@@ -334,6 +364,8 @@ Resources:
                 - !Sub ${RecoveryProposalsTable.Arn}/index/*
                 - !GetAtt IdentityLinksTable.Arn
                 - !Sub ${IdentityLinksTable.Arn}/index/*
+                - !GetAtt NotificationsTable.Arn
+                - !Sub ${NotificationsTable.Arn}/index/*
         # Envelope cipher needs GenerateDataKey (encrypt) + Decrypt
         # (decrypt) on the SantaProof KMS key only.
         - Version: '2012-10-17'

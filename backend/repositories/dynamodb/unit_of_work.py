@@ -409,6 +409,24 @@ class DynamoUnitOfWork(UnitOfWork):
                 }],
                 {_target(table.name, {"exchange_id": r.exchange_id, "pair_key": item["pair_key"]})},
             )
+        if method == "delete":
+            exchange_id, giver_id, recipient_id = args
+            return (
+                [{
+                    "Delete": {
+                        "TableName": table.name,
+                        "Key": {
+                            "exchange_id": exchange_id,
+                            "pair_key": pair_key(giver_id, recipient_id),
+                        },
+                        "ConditionExpression": "attribute_exists(pair_key)",
+                    }
+                }],
+                {_target(table.name, {
+                    "exchange_id": exchange_id,
+                    "pair_key": pair_key(giver_id, recipient_id),
+                })},
+            )
         raise ConsistencyError(f"unsupported restriction op: {method}")
 
     def _gift_action(self, method, *args, **kwargs):

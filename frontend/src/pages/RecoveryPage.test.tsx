@@ -23,6 +23,8 @@ const endpoints = vi.hoisted(() => ({
   approveRecovery: vi.fn(),
   rejectRecovery: vi.fn(),
   retryRecovery: vi.fn(),
+  getRecoveryProposal: vi.fn(),
+  redrawExchange: vi.fn(),
 }));
 
 vi.mock('../auth/cognito', () => cognito);
@@ -105,10 +107,29 @@ function participantSetup(exchange: Exchange = CLOSED_EXCHANGE) {
   endpoints.listParticipants.mockResolvedValue(ROSTER);
 }
 
+const PENDING_PROPOSAL = {
+  proposal_id: 'prop-1',
+  attempt: 1,
+  status: 'pending' as const,
+  dropped_participant_id: 'prt-bbbb2222',
+  base_generation: 1,
+  plan_generation: 2,
+  changed_count: 2,
+  privacy_risk: 'low' as const,
+  purchase_disruption: 'low' as const,
+  requires_organizer_approval: true,
+  result: RESULT,
+  created_at: '2025-11-20T00:00:00Z',
+};
+
 function organizerSetup(exchange: Exchange = CLOSED_EXCHANGE) {
   endpoints.getExchange.mockResolvedValue(exchange);
   endpoints.listMyExchanges.mockResolvedValue([exchange]);
   endpoints.listParticipants.mockResolvedValue(ROSTER);
+  endpoints.getRecoveryProposal.mockResolvedValue({
+    pending: PENDING_PROPOSAL,
+    history: [],
+  });
 }
 
 beforeEach(() => {
@@ -116,6 +137,10 @@ beforeEach(() => {
   cognito.getAuthUser.mockResolvedValue(authedUser);
   cognito.getAccessToken.mockResolvedValue('tok');
   endpoints.getMe.mockResolvedValue(profile);
+  endpoints.getRecoveryProposal.mockResolvedValue({
+    pending: null,
+    history: [],
+  });
 });
 
 describe('RecoveryPage — participant dropout', () => {
@@ -269,6 +294,46 @@ describe('RecoveryPage — organizer', () => {
     ).toBeInTheDocument();
   });
 
+  it('runs a manual full redraw after confirmation', async () => {
+    organizerSetup();
+    endpoints.getRecoveryProposal.mockResolvedValue({
+      pending: null,
+      history: [],
+    });
+    endpoints.redrawExchange.mockResolvedValue({
+      ...CLOSED_EXCHANGE,
+      active_generation: 3,
+    });
+    renderPage();
+    fireEvent.click(
+      await screen.findByRole('button', { name: /run full redraw/i }),
+    );
+    expect(endpoints.redrawExchange).not.toHaveBeenCalled();
+    fireEvent.click(
+      await screen.findByRole('button', { name: /confirm redraw/i }),
+    );
+    await waitFor(() =>
+      expect(endpoints.redrawExchange).toHaveBeenCalledWith(
+        'tok',
+        'ex-abc123',
+      ),
+    );
+    expect(
+      await screen.findByText(/full redraw complete/i),
+    ).toBeInTheDocument();
+  });
+
+  it('hides the redraw control while a proposal is pending', async () => {
+    organizerSetup(); // pending proposal set
+    renderPage();
+    await screen.findByRole('button', {
+      name: /approve pending recovery/i,
+    });
+    expect(
+      screen.queryByRole('button', { name: /run full redraw/i }),
+    ).not.toBeInTheDocument();
+  });
+
   it('does not show the participant dropout section to organizer-only users', async () => {
     organizerSetup();
     renderPage();
@@ -276,5 +341,74 @@ describe('RecoveryPage — organizer', () => {
     expect(
       screen.queryByRole('button', { name: /leave this exchange/i }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe('RecoveryPage — proposal visibility', () => {
+  it('shows the pending proposal details to the organizer', async () => {
+    organizerSetup();
+    renderPage();
+    expect(await screen.findByText(/proposal pending/i)).toBeInTheDocument();
+    expect(screen.getByText(/attempt 1/i)).toBeInTheDocument();
+    expect(screen.getByText(/plan generation 2/i)).toBeInTheDocument();
+    expect(screen.getByText(/privacy risk: low/i)).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /approve pending recovery/i }),
+    ).toBeEnabled();
+    expect(endpoints.getRecoveryProposal).toHaveBeenCalledWith(
+      'tok',
+      'ex-abc123',
+    );
+  });
+
+  it('hides approve/reject when no proposal is pending', async () => {
+    organizerSetup();
+    endpoints.getRecoveryProposal.mockResolvedValue({
+      pending: null,
+      history: [],
+    });
+    renderPage();
+    expect(
+      await screen.findByText(/no recovery proposal is waiting/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /approve pending recovery/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /reject proposal/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows safe recovery history entries', async () => {
+    organizerSetup();
+    endpoints.getRecoveryProposal.mockResolvedValue({
+      pending: null,
+      history: [
+        {
+          exchange_id: 'ex-abc123',
+          proposal_id: 'prop-0',
+          attempt: 1,
+          status: 'activated',
+          dropped_participant_id: 'prt-bbbb2222',
+          base_version: 3,
+          base_generation: 1,
+          result: { ...RESULT, status: 'success', generation: 2 },
+          created_at: '2025-11-19T00:00:00Z',
+          resolved_at: '2025-11-19T01:00:00Z',
+          roster_version: 4,
+        },
+      ],
+    });
+    renderPage();
+    expect(await screen.findByText(/recovery history/i)).toBeInTheDocument();
+    expect(screen.getByText(/activated/i)).toBeInTheDocument();
+    expect(screen.getByText(/generation 1 → 2/i)).toBeInTheDocument();
+  });
+
+  it('never requests proposal data for participants', async () => {
+    participantSetup();
+    renderPage();
+    await screen.findByText(/can.t take part this year/i);
+    expect(endpoints.getRecoveryProposal).not.toHaveBeenCalled();
   });
 });

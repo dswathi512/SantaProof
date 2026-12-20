@@ -8,6 +8,7 @@ from .enums import (
     ExchangeStatus,
     GiftStatus,
     GiftTransferability,
+    NotificationKind,
     OrganizerParticipationMode,
     ParticipantStatus,
     PrivacyRisk,
@@ -18,8 +19,9 @@ from .enums import (
 from .exchange import Exchange
 from .gift import GiftProgress
 from .identity_link import IdentityLink
+from .notification import Notification
 from .participant import Participant
-from .recovery import RecoveryResult
+from .recovery import ParticipantRecoveryOutcome, RecoveryResult
 from .recovery_proposal import RecoveryProposal, RecoveryProposalSummary
 from .restriction import Restriction
 from .user import User
@@ -34,8 +36,11 @@ __all__ = [
     "GiftStatus",
     "GiftTransferability",
     "IdentityLink",
+    "Notification",
+    "NotificationKind",
     "OrganizerParticipationMode",
     "Participant",
+    "ParticipantRecoveryOutcome",
     "ParticipantStatus",
     "PrivacyRisk",
     "PurchaseDisruption",

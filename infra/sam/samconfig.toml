@@ -1,0 +1,14 @@
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "santaproof-dev"
+resolve_s3 = true
+s3_prefix = "santaproof-dev"
+region = "ap-southeast-2"
+confirm_changeset = true
+capabilities = "CAPABILITY_IAM"
+parameter_overrides = "Environment=\"dev\" TablePrefix=\"santaproof-dev\" CorsAllowedOrigins=\"http://localhost:5173\""
+image_repositories = []
+
+[default.global.parameters]
+region = "ap-southeast-2"

@@ -27,6 +27,7 @@ from repositories import (
     InMemoryExchangeRepository,
     InMemoryGiftProgressRepository,
     InMemoryIdentityLinkRepository,
+    InMemoryNotificationRepository,
     InMemoryParticipantRepository,
     InMemoryPendingRecoveryRepository,
     InMemoryRestrictionRepository,
@@ -37,6 +38,8 @@ from repositories.errors import NotFoundError
 from services import (
     AssignmentService,
     ExchangeService,
+    GiftService,
+    NotificationService,
     ParticipantService,
     RecoveryService,
     UserService,
@@ -86,7 +89,18 @@ def stack():
         "wishlists": InMemoryWishlistRepository(participants),
         "assignments": InMemoryAssignmentRepository(),
         "gifts": InMemoryGiftProgressRepository(),
+        "notifications": InMemoryNotificationRepository(),
+        "proposals": InMemoryPendingRecoveryRepository(),
     }
+    assignment_service = AssignmentService(
+        exchanges=repos["exchanges"],
+        participants=participants,
+        restrictions=repos["restrictions"],
+        assignments=repos["assignments"],
+        wishlists=repos["wishlists"],
+        proposals=repos["proposals"],
+        notifications=repos["notifications"],
+    )
     services = ServiceRegistry(
         users=UserService(users=users, identity_links=links),
         exchanges=ExchangeService(
@@ -105,12 +119,12 @@ def stack():
             participants=participants,
             wishlists=repos["wishlists"],
         ),
-        assignments=AssignmentService(
+        assignments=assignment_service,
+        gifts=GiftService(
             exchanges=repos["exchanges"],
             participants=participants,
-            restrictions=repos["restrictions"],
-            assignments=repos["assignments"],
-            wishlists=repos["wishlists"],
+            assignments=assignment_service,
+            gifts=repos["gifts"],
         ),
         recovery=RecoveryService(
             exchanges=repos["exchanges"],
@@ -119,7 +133,11 @@ def stack():
             assignments=repos["assignments"],
             wishlists=repos["wishlists"],
             gifts=repos["gifts"],
-            proposals=InMemoryPendingRecoveryRepository(),
+            proposals=repos["proposals"],
+            notifications=repos["notifications"],
+        ),
+        notifications=NotificationService(
+            notifications=repos["notifications"]
         ),
     )
     resolver = IdentityResolver(users=users, identity_links=links)
@@ -530,21 +548,21 @@ def test_organizer_cannot_obtain_full_mapping(stack):
 
 
 def test_recovery_routes_require_auth_and_return_safe_result(stack):
-    """Dropout/retry responses are RecoveryResult only — the private
-    plan (mapping, assessments) is never serialized."""
+    """Dropout returns the participant-safe outcome (status +
+    generation ONLY) — no recovery diagnostics, no private plan. The
+    organizer approve/retry endpoints keep the aggregate
+    RecoveryResult contract."""
     eid, ids = _setup_drawn_exchange(stack)
     resp = _call(stack, "POST", f"/exchanges/{eid}/recovery/dropout",
                  sub=ALICE_SUB)
     assert resp["statusCode"] == 200
     result = _body(resp)
-    # Organizer-safe fields only.
-    assert set(result) == {
-        "status", "generation", "privacy_risk", "purchase_disruption",
-        "changed_count", "gift_issues", "privacy_exceptions",
-        "requires_organizer_approval",
-    }
+    # Participant-safe fields only — diagnostics stay organizer-side.
+    assert set(result) == {"status", "generation"}
     assert "assignments" not in result
     assert "mapping" not in result
+    assert "gift_issues" not in result
+    assert "privacy_risk" not in result
 
 
 def test_recovery_unauthenticated_is_401(stack):
@@ -790,6 +808,36 @@ def test_roster_responses_contain_no_user_id(stack):
         assert ids["bob"] not in resp["body"]
 
 
+def test_roster_returns_display_names_without_private_fields(stack):
+    stack.services.users.provision(
+        _identity(ORG_SUB), email="org@x.com", display_name="Organizer"
+    )
+    stack.services.users.provision(
+        _identity(ALICE_SUB), email="a@x.com", display_name="Jahnavi"
+    )
+    stack.services.users.provision(
+        _identity(BOB_SUB), email="b@x.com", display_name="Ram"
+    )
+    ex = _body(
+        _call(stack, "POST", "/exchanges", body=_exchange_body())
+    )
+    eid = ex["exchange_id"]
+    _call(stack, "POST", f"/exchanges/{eid}/transition",
+          body={"target": "open"})
+    _call(stack, "POST", f"/exchanges/{eid}/join", sub=ALICE_SUB)
+    _call(stack, "POST", f"/exchanges/{eid}/join", sub=BOB_SUB)
+
+    resp = _call(stack, "GET", f"/exchanges/{eid}/participants",
+                 sub=ALICE_SUB)
+    assert resp["statusCode"] == 200
+    roster = _body(resp)
+    assert {p["display_name"] for p in roster} == {"Jahnavi", "Ram"}
+    for p in roster:
+        assert "user_id" not in p
+        assert "email" not in p
+        assert p["participant_id"]  # internal ID still present for APIs
+
+
 def test_join_response_contains_no_user_id(stack):
     _provision(stack, ORG_SUB)
     _provision(stack, CAROL_SUB)
@@ -992,3 +1040,312 @@ def test_null_request_context_fields(stack):
     # requestContext is gone so no HTTP method is known — the request
     # resolves cleanly to 405 rather than crashing into a 500.
     assert resp["statusCode"] == 405
+
+
+# === participants/me + restriction removal ==================================
+
+
+def _setup_open_exchange(stack):
+    """Org + alice + bob provisioned; exchange OPEN with two JOINED
+    participants (no draw). Returns (exchange_id, user_ids)."""
+    _provision(stack, ORG_SUB)
+    alice = _provision(stack, ALICE_SUB)
+    bob = _provision(stack, BOB_SUB)
+    ex = _body(_call(stack, "POST", "/exchanges",
+                     body=_exchange_body(organizer_mode="organizer_only")))
+    eid = ex["exchange_id"]
+    _call(stack, "POST", f"/exchanges/{eid}/transition",
+          body={"target": "open"})
+    _call(stack, "POST", f"/exchanges/{eid}/join", sub=ALICE_SUB)
+    _call(stack, "POST", f"/exchanges/{eid}/join", sub=BOB_SUB)
+    return eid, {"alice": alice.actor_user_id, "bob": bob.actor_user_id}
+
+
+def test_get_my_participant_returns_own_record(stack):
+    eid, ids = _setup_open_exchange(stack)
+    resp = _call(stack, "GET", f"/exchanges/{eid}/participants/me",
+                 sub=ALICE_SUB)
+    assert resp["statusCode"] == 200
+    body = _body(resp)
+    assert body["participant_id"] == _pid_for(stack, eid, ids["alice"])
+    assert body["exchange_id"] == eid
+    assert body["participation_status"] == "joined"
+    # The sanitized view never leaks user_id.
+    assert "user_id" not in body
+
+
+def test_get_my_participant_denies_organizer_only_and_outsider(stack):
+    eid, _ = _setup_open_exchange(stack)
+    # Organizer-only creator has no participant record -> 403.
+    resp = _call(stack, "GET", f"/exchanges/{eid}/participants/me",
+                 sub=ORG_SUB)
+    assert resp["statusCode"] == 403
+    # Provisioned outsider -> 403.
+    _provision(stack, CAROL_SUB)
+    resp = _call(stack, "GET", f"/exchanges/{eid}/participants/me",
+                 sub=CAROL_SUB)
+    assert resp["statusCode"] == 403
+    # Unknown exchange -> 404.
+    resp = _call(stack, "GET", "/exchanges/ex-ghost/participants/me",
+                 sub=ALICE_SUB)
+    assert resp["statusCode"] == 404
+
+
+def test_delete_restriction_lifecycle(stack):
+    eid, ids = _setup_open_exchange(stack)
+    alice_pid = _pid_for(stack, eid, ids["alice"])
+    bob_pid = _pid_for(stack, eid, ids["bob"])
+    add = _call(
+        stack, "POST", f"/exchanges/{eid}/restrictions", sub=ALICE_SUB,
+        body={"giver_participant_id": alice_pid,
+              "recipient_participant_id": bob_pid},
+    )
+    assert add["statusCode"] in (200, 201)
+
+    # Bob cannot delete alice's restriction -> 404 (not his to remove).
+    resp = _call(stack, "DELETE",
+                 f"/exchanges/{eid}/restrictions/{alice_pid}",
+                 sub=BOB_SUB)
+    assert resp["statusCode"] == 404
+
+    # Alice deletes her own -> 204, and her list is empty afterwards.
+    resp = _call(stack, "DELETE",
+                 f"/exchanges/{eid}/restrictions/{bob_pid}",
+                 sub=ALICE_SUB)
+    assert resp["statusCode"] == 204
+    listed = _call(stack, "GET", f"/exchanges/{eid}/restrictions",
+                   sub=ALICE_SUB)
+    assert _body(listed) == []
+
+    # Repeating the delete -> 404.
+    resp = _call(stack, "DELETE",
+                 f"/exchanges/{eid}/restrictions/{bob_pid}",
+                 sub=ALICE_SUB)
+    assert resp["statusCode"] == 404
+
+
+def test_delete_restriction_denied_post_draw(stack):
+    eid, ids = _setup_drawn_exchange(stack)
+    bob_pid = _pid_for(stack, eid, ids["bob"])
+    resp = _call(stack, "DELETE",
+                 f"/exchanges/{eid}/restrictions/{bob_pid}",
+                 sub=ALICE_SUB)
+    assert resp["statusCode"] == 409
+
+
+# === restriction privacy — aggregate summary ==============================
+
+
+def test_restrictions_summary_aggregate_for_organizer(stack):
+    eid, ids = _setup_open_exchange(stack)
+    alice_pid = _pid_for(stack, eid, ids["alice"])
+    bob_pid = _pid_for(stack, eid, ids["bob"])
+    url = f"/exchanges/{eid}/restrictions/summary"
+
+    # Empty exchange -> False for organizer and participants.
+    assert _body(_call(stack, "GET", url, sub=ORG_SUB)) == {
+        "has_restrictions": False
+    }
+    assert _body(_call(stack, "GET", url, sub=ALICE_SUB)) == {
+        "has_restrictions": False
+    }
+
+    # Two restrictions by different givers -> still a bare True.
+    _call(stack, "POST", f"/exchanges/{eid}/restrictions", sub=ALICE_SUB,
+          body={"giver_participant_id": alice_pid,
+                "recipient_participant_id": bob_pid})
+    assert _body(_call(stack, "GET", url, sub=ORG_SUB)) == {
+        "has_restrictions": True
+    }
+    # Response shape carries no counts, ids or pairings.
+    body = _body(_call(stack, "GET", url, sub=ORG_SUB))
+    assert set(body) == {"has_restrictions"}
+
+
+def test_restrictions_summary_denies_outsider(stack):
+    eid, _ = _setup_open_exchange(stack)
+    _provision(stack, CAROL_SUB)
+    resp = _call(stack, "GET",
+                 f"/exchanges/{eid}/restrictions/summary",
+                 sub=CAROL_SUB)
+    assert resp["statusCode"] == 403
+
+
+def test_organizer_never_receives_restriction_mapping(stack):
+    """The organizer (non-participant) cannot list, and the summary is
+    the only restriction signal available to them."""
+    eid, ids = _setup_open_exchange(stack)
+    alice_pid = _pid_for(stack, eid, ids["alice"])
+    bob_pid = _pid_for(stack, eid, ids["bob"])
+    _call(stack, "POST", f"/exchanges/{eid}/restrictions", sub=ALICE_SUB,
+          body={"giver_participant_id": alice_pid,
+                "recipient_participant_id": bob_pid})
+    # Full list is participant-scoped: organizer gets 403.
+    resp = _call(stack, "GET", f"/exchanges/{eid}/restrictions",
+                 sub=ORG_SUB)
+    assert resp["statusCode"] == 403
+    # Summary leaks nothing beyond the boolean.
+    body = _body(_call(stack, "GET",
+                       f"/exchanges/{eid}/restrictions/summary",
+                       sub=ORG_SUB))
+    assert body == {"has_restrictions": True}
+
+
+def test_alice_cannot_read_or_delete_bobs_restrictions(stack):
+    """E2E: bob's restriction is invisible to and undeletable by alice."""
+    eid, ids = _setup_open_exchange(stack)
+    alice_pid = _pid_for(stack, eid, ids["alice"])
+    bob_pid = _pid_for(stack, eid, ids["bob"])
+    _call(stack, "POST", f"/exchanges/{eid}/restrictions", sub=BOB_SUB,
+          body={"giver_participant_id": bob_pid,
+                "recipient_participant_id": alice_pid})
+    # Alice's own list stays empty.
+    assert _body(_call(stack, "GET", f"/exchanges/{eid}/restrictions",
+                       sub=ALICE_SUB)) == []
+    # Alice cannot delete bob's restriction: targeting bob as recipient
+    # looks for an alice->bob restriction she never created -> 404.
+    resp = _call(stack, "DELETE",
+                 f"/exchanges/{eid}/restrictions/{bob_pid}",
+                 sub=ALICE_SUB)
+    assert resp["statusCode"] == 404
+    # Bob's restriction survives.
+    bob_list = _body(_call(stack, "GET", f"/exchanges/{eid}/restrictions",
+                           sub=BOB_SUB))
+    assert len(bob_list) == 1
+    assert bob_list[0]["giver_id"] == bob_pid
+
+
+# === Batch: joined exchanges, gift progress, recovery proposal =============
+
+
+def test_joined_exchanges_lists_only_joined(stack):
+    eid, ids = _setup_open_exchange(stack)
+    # Alice joined; bob joined; org did not (organizer_only).
+    resp = _call(stack, "GET", "/exchanges/joined", sub=ALICE_SUB)
+    assert resp["statusCode"] == 200
+    body = _body(resp)
+    assert [e["exchange_id"] for e in body] == [eid]
+    # Organizer-only creator has NOT joined -> empty list, not their
+    # organized exchange (that comes from GET /exchanges).
+    resp = _call(stack, "GET", "/exchanges/joined", sub=ORG_SUB)
+    assert _body(resp) == []
+    # Organized list still works independently.
+    organized = _body(_call(stack, "GET", "/exchanges", sub=ORG_SUB))
+    assert [e["exchange_id"] for e in organized] == [eid]
+    # Outsider -> empty.
+    _provision(stack, CAROL_SUB)
+    assert _body(_call(stack, "GET", "/exchanges/joined",
+                       sub=CAROL_SUB)) == []
+
+
+def test_joined_exchanges_dedupes_organizer_participant(stack):
+    # organizer_and_participant: org both organizes AND joins -> appears
+    # once in joined, once in organized; merged view has one card.
+    _provision(stack, ORG_SUB)
+    _provision(stack, ALICE_SUB)
+    ex = _body(_call(stack, "POST", "/exchanges", body=_exchange_body(
+        organizer_mode="organizer_and_participant")))
+    eid = ex["exchange_id"]
+    _call(stack, "POST", f"/exchanges/{eid}/transition",
+          body={"target": "open"})
+    _call(stack, "POST", f"/exchanges/{eid}/join", sub=ALICE_SUB)
+    joined = _body(_call(stack, "GET", "/exchanges/joined", sub=ORG_SUB))
+    organized = _body(_call(stack, "GET", "/exchanges", sub=ORG_SUB))
+    assert [e["exchange_id"] for e in joined] == [eid]
+    assert [e["exchange_id"] for e in organized] == [eid]
+    # No user_id/organizer_id leakage in either view.
+    assert "organizer_id" not in joined[0]
+    assert "user_id" not in str(joined)
+
+
+def test_gift_progress_participant_flow(stack):
+    eid, _ = _setup_drawn_exchange(stack)
+    # Before any record: null.
+    resp = _call(stack, "GET", f"/exchanges/{eid}/gift-progress",
+                 sub=ALICE_SUB)
+    assert resp["statusCode"] == 200
+    assert _body(resp) is None
+    # PUT own progress.
+    resp = _call(stack, "PUT", f"/exchanges/{eid}/gift-progress",
+                 sub=ALICE_SUB,
+                 body={"status": "planning", "category": "books",
+                       "personalized": True})
+    assert resp["statusCode"] == 200
+    body = _body(resp)
+    assert body["status"] == "planning"
+    assert body["category"] == "books"
+    # Persisted on re-read.
+    again = _body(_call(stack, "GET", f"/exchanges/{eid}/gift-progress",
+                        sub=ALICE_SUB))
+    assert again["status"] == "planning"
+    # Bob unaffected.
+    assert _body(_call(stack, "GET", f"/exchanges/{eid}/gift-progress",
+                       sub=BOB_SUB)) is None
+    # Invalid status -> 400.
+    resp = _call(stack, "PUT", f"/exchanges/{eid}/gift-progress",
+                 sub=ALICE_SUB, body={"status": "bogus"})
+    assert resp["statusCode"] == 400
+    # Non-participant -> 403; organizer-only -> 403.
+    _provision(stack, CAROL_SUB)
+    assert _call(stack, "GET", f"/exchanges/{eid}/gift-progress",
+                 sub=CAROL_SUB)["statusCode"] == 403
+    assert _call(stack, "GET", f"/exchanges/{eid}/gift-progress",
+                 sub=ORG_SUB)["statusCode"] == 403
+
+
+def test_gift_progress_summary_organizer_only_aggregate(stack):
+    eid, _ = _setup_drawn_exchange(stack)
+    _call(stack, "PUT", f"/exchanges/{eid}/gift-progress", sub=ALICE_SUB,
+          body={"status": "purchased"})
+    url = f"/exchanges/{eid}/gift-progress/summary"
+    # Participant denied.
+    assert _call(stack, "GET", url, sub=ALICE_SUB)["statusCode"] == 403
+    resp = _call(stack, "GET", url, sub=ORG_SUB)
+    assert resp["statusCode"] == 200
+    body = _body(resp)
+    assert body["has_active_draw"] is True
+    assert body["total"] == 2
+    assert body["by_status"]["purchased"] == 1
+    assert body["by_status"]["not_started"] == 1
+    # Aggregate only — no IDs anywhere.
+    assert "prt-" not in str(body) and "giver" not in str(body)
+
+
+def test_gift_progress_put_denied_without_draw(stack):
+    eid, _ = _setup_open_exchange(stack)
+    resp = _call(stack, "PUT", f"/exchanges/{eid}/gift-progress",
+                 sub=ALICE_SUB, body={"status": "planning"})
+    assert resp["statusCode"] == 409  # no_active_generation
+
+
+def test_recovery_proposal_status_organizer_only(stack):
+    eid, _ = _setup_drawn_exchange(stack)
+    url = f"/exchanges/{eid}/recovery/proposal"
+    # No proposal yet -> pending null + empty history.
+    resp = _call(stack, "GET", url, sub=ORG_SUB)
+    assert resp["statusCode"] == 200
+    body = _body(resp)
+    assert body["pending"] is None
+    assert body["history"] == []
+    # Participants and outsiders denied.
+    assert _call(stack, "GET", url, sub=ALICE_SUB)["statusCode"] == 403
+    _provision(stack, CAROL_SUB)
+    assert _call(stack, "GET", url, sub=CAROL_SUB)["statusCode"] == 403
+
+
+def test_recovery_proposal_status_after_dropout(stack):
+    """End-to-end: dropout -> pending proposal visible to organizer with
+    safe fields only; participant still denied."""
+    eid, ids = _setup_drawn_exchange(stack)
+    # Force an approval-requiring scenario is engine-dependent; a plain
+    # dropout may auto-activate. Either way the endpoint must respond
+    # safely — assert shape, not a specific pending state.
+    _call(stack, "POST", f"/exchanges/{eid}/recovery/dropout",
+          sub=ALICE_SUB)
+    body = _body(_call(stack, "GET", f"/exchanges/{eid}/recovery/proposal",
+                       sub=ORG_SUB))
+    assert set(body) == {"pending", "history"}
+    for entry in ([body["pending"]] if body["pending"] else []) + body["history"]:
+        # No assignment mapping or signature fields may leak.
+        for forbidden in ("assignments", "roster_signature", "plan"):
+            assert forbidden not in entry

@@ -25,6 +25,7 @@ from .errors import (
     ParticipantNotFoundError,
     RecoveryComputationError,
     RecoveryPendingError,
+    RestrictionNotFoundError,
     ServiceError,
     StaleProposalError,
     UnauthorizedError,
@@ -32,6 +33,8 @@ from .errors import (
     WishlistNotFoundError,
 )
 from .exchange_service import ExchangeService
+from .gift_service import GiftService
+from .notification_service import NotificationService
 from .participant_service import ParticipantService
 from .recovery_service import RecoveryService
 from .user_service import UserService
@@ -46,6 +49,7 @@ __all__ = [
     "ExchangeNotAcceptingParticipantsError",
     "ExchangeNotFoundError",
     "ExchangeService",
+    "GiftService",
     "InfeasibleDrawError",
     "InvalidLifecycleTransitionError",
     "InvalidOrganizerModeError",
@@ -54,12 +58,14 @@ __all__ = [
     "InvalidWishlistError",
     "MyAssignment",
     "NoActiveGenerationError",
+    "NotificationService",
     "NoPendingRecoveryError",
     "OrphanedGenerationError",
     "ParticipantNotFoundError",
     "ParticipantService",
     "RecoveryComputationError",
     "RecoveryPendingError",
+    "RestrictionNotFoundError",
     "RecoveryService",
     "ServiceError",
     "StaleProposalError",

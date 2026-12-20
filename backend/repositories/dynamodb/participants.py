@@ -65,6 +65,17 @@ class DynamoParticipantRepository(ParticipantRepository):
         )
         return tuple(item_to_model(item, Participant) for item in items)
 
+    def list_by_user(self, user_id: str) -> tuple[Participant, ...]:
+        items = query_all(
+            self._table,
+            IndexName="UserIdIndex",
+            KeyConditionExpression="user_id = :user_id",
+            ExpressionAttributeValues={":user_id": user_id},
+            # GSIs are always eventually consistent — ConsistentRead is
+            # not supported on index queries.
+        )
+        return tuple(item_to_model(item, Participant) for item in items)
+
     def update_status(
         self,
         exchange_id: str,

@@ -13,7 +13,7 @@ from botocore.exceptions import ClientError
 
 from models import Restriction
 
-from ..errors import DuplicateError
+from ..errors import DuplicateError, NotFoundError
 from ..interfaces import RestrictionRepository
 from ._serde import encode, item_to_model, query_all
 
@@ -58,6 +58,22 @@ class DynamoRestrictionRepository(RestrictionRepository):
             ConsistentRead=True,
         )
         return tuple(item_to_model(item, Restriction) for item in items)
+
+    def delete(
+        self, exchange_id: str, giver_id: str, recipient_id: str
+    ) -> None:
+        response = self._table.delete_item(
+            Key={
+                "exchange_id": exchange_id,
+                "pair_key": pair_key(giver_id, recipient_id),
+            },
+            ReturnValues="ALL_OLD",
+        )
+        if "Attributes" not in response:
+            raise NotFoundError(
+                f"restriction not found: {giver_id!r} -> {recipient_id!r} "
+                f"in exchange {exchange_id!r}"
+            )
 
 
 def _is_conditional_failure(exc: ClientError) -> bool:

@@ -68,3 +68,31 @@ class RecoveryResult(DomainModel):
             privacy_exceptions=get_field(data, "privacy_exceptions"),
             requires_organizer_approval=get_field(data, "requires_organizer_approval"),
         )
+
+
+@dataclass(frozen=True)
+class ParticipantRecoveryOutcome(DomainModel):
+    """Participant-safe dropout outcome.
+
+    Returned to the participant who dropped out. Carries ONLY the
+    lifecycle status and the activated generation number — never
+    recovery diagnostics (changed counts, gift issues, privacy risk,
+    purchase disruption, proposal internals), which remain
+    organizer-only signals on ``RecoveryResult``.
+    """
+
+    status: RecoveryStatus
+    generation: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "status", require_enum(RecoveryStatus, self.status, "status")
+        )
+        require_positive_int(self.generation, "generation")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ParticipantRecoveryOutcome:
+        return cls(
+            status=get_field(data, "status"),
+            generation=get_field(data, "generation"),
+        )

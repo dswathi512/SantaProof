@@ -6,12 +6,18 @@
  */
 
 import type {
+  DropoutOutcome,
   Exchange,
   ExchangeStatus,
+  GiftProgress,
+  GiftProgressSummary,
+  GiftStatus,
   MyAssignment,
+  Notification,
   OrganizerParticipationMode,
   Participant,
   ParticipantStatus,
+  RecoveryProposalStatusResponse,
   Restriction,
   User,
   RecoveryResult,
@@ -64,11 +70,17 @@ export function createExchange(
   });
 }
 
-/** GET /exchanges — exchanges ORGANIZED by the caller only. The backend
- *  has no endpoint listing exchanges the caller joined as a
- *  participant; those are reached via their exchange ID. */
+/** GET /exchanges — exchanges ORGANIZED by the caller only. */
 export function listMyExchanges(token: string): Promise<Exchange[]> {
   return apiRequest<Exchange[]>('/exchanges', { token });
+}
+
+/** GET /exchanges/joined — exchanges where the caller holds a JOINED
+ *  participant record. Identity comes from the JWT server-side; the
+ *  response may overlap with listMyExchanges (organizer who also
+ *  participates) — merge by exchange_id on the client. */
+export function listJoinedExchanges(token: string): Promise<Exchange[]> {
+  return apiRequest<Exchange[]>('/exchanges/joined', { token });
 }
 
 /** GET /exchanges/{id} — actor-scoped metadata (organizer or JOINED
@@ -146,6 +158,19 @@ export function listParticipants(
   );
 }
 
+/** GET /exchanges/{id}/participants/me — the caller's OWN participant
+ *  record, resolved server-side from the JWT identity. 403/404 when the
+ *  caller has not JOINED this exchange. */
+export function getMyParticipant(
+  token: string,
+  exchangeId: string,
+): Promise<Participant> {
+  return apiRequest<Participant>(
+    `/exchanges/${encodeURIComponent(exchangeId)}/participants/me`,
+    { token },
+  );
+}
+
 /** POST /exchanges/{id}/participants/{pid}/status — organizer may set
  *  REMOVED on others; self-service leave uses the /leave route. The
  *  frontend cannot currently self-identify its own participant_id
@@ -178,11 +203,39 @@ export function listRestrictions(
   );
 }
 
+/** DELETE /exchanges/{id}/restrictions/{recipientId} — removes the
+ *  caller's OWN restriction on that recipient. The giver is resolved
+ *  server-side; 404 when no such restriction exists, 409 outside
+ *  DRAFT/OPEN. */
+export function deleteRestriction(
+  token: string,
+  exchangeId: string,
+  recipientParticipantId: string,
+): Promise<void> {
+  return apiRequest<void>(
+    `/exchanges/${encodeURIComponent(exchangeId)}/restrictions/` +
+      `${encodeURIComponent(recipientParticipantId)}`,
+    { method: 'DELETE', token },
+  );
+}
+
+/** GET /exchanges/{id}/restrictions/summary — aggregate boolean only.
+ *  Available to the organizer and JOINED participants; never exposes
+ *  counts, givers or pairings. */
+export function getRestrictionsSummary(
+  token: string,
+  exchangeId: string,
+): Promise<{ has_restrictions: boolean }> {
+  return apiRequest<{ has_restrictions: boolean }>(
+    `/exchanges/${encodeURIComponent(exchangeId)}/restrictions/summary`,
+    { token },
+  );
+}
+
 /** POST /exchanges/{id}/restrictions — the giver (actor's own
- *  participant record) forbids buying for recipient_participant_id.
- *  BLOCKED in the UI: the API never exposes the caller's own
- *  participant_id (user_id is stripped), so giver_participant_id cannot
- *  be determined client-side. Documented Phase 8B gap. */
+ *  participant record, supplied from GET participants/me) forbids
+ *  buying for recipient_participant_id. The backend independently
+ *  verifies giver ownership, membership and exchange state. */
 export function addRestriction(
   token: string,
   exchangeId: string,
@@ -272,6 +325,55 @@ export function getAssignedWishlist(
   );
 }
 
+// -- gift progress -------------------------------------------------------------
+
+/** GET /exchanges/{id}/gift-progress — the caller's OWN gift progress.
+ *  Returns null before the draw or when no record exists. Requires a
+ *  consistent active assignment; ownership is resolved server-side. */
+export function getMyGiftProgress(
+  token: string,
+  exchangeId: string,
+): Promise<GiftProgress | null> {
+  return apiRequest<GiftProgress | null>(
+    `/exchanges/${encodeURIComponent(exchangeId)}/gift-progress`,
+    { token },
+  );
+}
+
+/** PUT /exchanges/{id}/gift-progress — upsert the caller's OWN progress.
+ *  Only `status` is required; the remaining fields are optional extras
+ *  validated by the backend model. 409 no_active_generation before the
+ *  draw. */
+export function putMyGiftProgress(
+  token: string,
+  exchangeId: string,
+  input: {
+    status: GiftStatus;
+    transferability?: 'yes' | 'somewhat' | 'no';
+    category?: string;
+    compatible_categories?: string[];
+    personalized?: boolean;
+  },
+): Promise<GiftProgress> {
+  return apiRequest<GiftProgress>(
+    `/exchanges/${encodeURIComponent(exchangeId)}/gift-progress`,
+    { method: 'PUT', token, body: input },
+  );
+}
+
+/** GET /exchanges/{id}/gift-progress/summary — organizer-only aggregate
+ *  counts by status. Never includes participant IDs or per-person
+ *  records. `has_active_draw` is false before the draw. */
+export function getGiftProgressSummary(
+  token: string,
+  exchangeId: string,
+): Promise<GiftProgressSummary> {
+  return apiRequest<GiftProgressSummary>(
+    `/exchanges/${encodeURIComponent(exchangeId)}/gift-progress/summary`,
+    { token },
+  );
+}
+
 // -- recovery (Phase 8D) ------------------------------------------------------
 
 /** POST /exchanges/{id}/recovery/dropout — SELF-SERVICE: the actor's own
@@ -281,9 +383,41 @@ export function getAssignedWishlist(
 export function requestDropout(
   token: string,
   exchangeId: string,
-): Promise<RecoveryResult> {
-  return apiRequest<RecoveryResult>(
+): Promise<DropoutOutcome> {
+  return apiRequest<DropoutOutcome>(
     `/exchanges/${encodeURIComponent(exchangeId)}/recovery/dropout`,
+    { method: 'POST', token },
+  );
+}
+
+/** POST /exchanges/{id}/redraw — organizer-only manual full redraw of
+ *  the CURRENT JOINED roster as a new generation. Prior generations
+ *  are retained; the active pointer moves forward. 409
+ *  recovery_pending while a proposal awaits approval. */
+export function redrawExchange(
+  token: string,
+  exchangeId: string,
+): Promise<Exchange> {
+  return apiRequest<Exchange>(
+    `/exchanges/${encodeURIComponent(exchangeId)}/redraw`,
+    { method: 'POST', token },
+  );
+}
+
+/** GET /notifications — the caller's own in-app notifications,
+ *  newest first. Actor-scoped; there is no organizer read path. */
+export function listNotifications(token: string): Promise<Notification[]> {
+  return apiRequest<Notification[]>('/notifications', { token });
+}
+
+/** POST /notifications/{id}/read — mark the caller's own notification
+ *  read. 204 on success; 404 when the ID isn't theirs. */
+export function markNotificationRead(
+  token: string,
+  notificationId: string,
+): Promise<void> {
+  return apiRequest<void>(
+    `/notifications/${encodeURIComponent(notificationId)}/read`,
     { method: 'POST', token },
   );
 }
@@ -324,5 +458,18 @@ export function retryRecovery(
   return apiRequest<RecoveryResult>(
     `/exchanges/${encodeURIComponent(exchangeId)}/recovery/retry`,
     { method: 'POST', token, body: { participant_id: participantId } },
+  );
+}
+
+/** GET /exchanges/{id}/recovery/proposal — organizer-only view of the
+ *  pending recovery proposal plus metadata-only history. Participants
+ *  get 403. `pending` is null when nothing awaits approval. */
+export function getRecoveryProposal(
+  token: string,
+  exchangeId: string,
+): Promise<RecoveryProposalStatusResponse> {
+  return apiRequest<RecoveryProposalStatusResponse>(
+    `/exchanges/${encodeURIComponent(exchangeId)}/recovery/proposal`,
+    { token },
   );
 }

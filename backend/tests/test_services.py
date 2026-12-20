@@ -27,6 +27,7 @@ from services import (
     InvalidRestrictionError,
     ParticipantNotFoundError,
     ParticipantService,
+    RestrictionNotFoundError,
     UnauthorizedError,
     UserNotFoundError,
 )
@@ -678,6 +679,109 @@ def test_restriction_outsider_denied(env):
         svc.list_restrictions(ex.exchange_id, actor_user_id="carol")
 
 
+# --- self participant identity ---------------------------------------------------
+
+
+def test_get_my_participant_returns_own_record(env):
+    ex, a, b = _ex_with_two(env)
+    svc = env["participant_service"]
+    mine = svc.get_my_participant(ex.exchange_id, actor_user_id="alice")
+    assert mine.participant_id == a.participant_id
+    assert mine.user_id == "alice"
+    assert mine.exchange_id == ex.exchange_id
+
+
+def test_get_my_participant_denies_nonparticipants(env):
+    ex, a, b = _ex_with_two(env)
+    svc = env["participant_service"]
+    # Organizer-only creator has no participant record.
+    with pytest.raises(UnauthorizedError):
+        svc.get_my_participant(ex.exchange_id, actor_user_id="org")
+    # Outsider with a user record but no participation.
+    with pytest.raises(UnauthorizedError):
+        svc.get_my_participant(ex.exchange_id, actor_user_id="carol")
+    # Unknown exchange.
+    with pytest.raises(ExchangeNotFoundError):
+        svc.get_my_participant("ex-ghost", actor_user_id="alice")
+
+
+# --- restriction removal ---------------------------------------------------------
+
+
+def test_remove_restriction_deletes_own_only(env):
+    ex, a, b = _ex_with_two(env)
+    svc = env["participant_service"]
+    svc.add_restriction(
+        ex.exchange_id, actor_user_id="alice",
+        giver_participant_id=a.participant_id,
+        recipient_participant_id=b.participant_id,
+    )
+    # Bob cannot remove alice's restriction — it is not his to delete.
+    with pytest.raises(RestrictionNotFoundError):
+        svc.remove_restriction(
+            ex.exchange_id, actor_user_id="bob",
+            recipient_participant_id=a.participant_id,
+        )
+    # Alice removes her own.
+    svc.remove_restriction(
+        ex.exchange_id, actor_user_id="alice",
+        recipient_participant_id=b.participant_id,
+    )
+    assert svc.list_restrictions(ex.exchange_id, actor_user_id="alice") == ()
+    # Second delete finds nothing.
+    with pytest.raises(RestrictionNotFoundError):
+        svc.remove_restriction(
+            ex.exchange_id, actor_user_id="alice",
+            recipient_participant_id=b.participant_id,
+        )
+
+
+def test_remove_restriction_rejects_invalid_targets(env):
+    ex, a, b = _ex_with_two(env)
+    svc = env["participant_service"]
+    # Unknown recipient participant.
+    with pytest.raises(ParticipantNotFoundError):
+        svc.remove_restriction(
+            ex.exchange_id, actor_user_id="alice",
+            recipient_participant_id="ghost",
+        )
+    # Self-target.
+    svc.add_restriction(
+        ex.exchange_id, actor_user_id="alice",
+        giver_participant_id=a.participant_id,
+        recipient_participant_id=b.participant_id,
+    )
+    with pytest.raises(InvalidRestrictionError):
+        svc.remove_restriction(
+            ex.exchange_id, actor_user_id="alice",
+            recipient_participant_id=a.participant_id,
+        )
+    # Non-participant actor.
+    with pytest.raises(UnauthorizedError):
+        svc.remove_restriction(
+            ex.exchange_id, actor_user_id="carol",
+            recipient_participant_id=b.participant_id,
+        )
+
+
+def test_remove_restriction_denied_after_draw(env):
+    ex, a, b = _ex_with_two(env)
+    svc = env["participant_service"]
+    svc.add_restriction(
+        ex.exchange_id, actor_user_id="alice",
+        giver_participant_id=a.participant_id,
+        recipient_participant_id=b.participant_id,
+    )
+    env["exchange_service"].transition_status(
+        ex.exchange_id, actor_user_id="org", target=ExchangeStatus.CLOSED
+    )
+    with pytest.raises(InvalidLifecycleTransitionError):
+        svc.remove_restriction(
+            ex.exchange_id, actor_user_id="alice",
+            recipient_participant_id=b.participant_id,
+        )
+
+
 def test_restriction_dropped_and_removed_denied(env):
     ex, a, b = _ex_with_two(env)
     svc = env["participant_service"]
@@ -730,3 +834,149 @@ def test_restriction_organizer_player_sees_only_own(env):
     assert len(
         svc.list_restrictions(ex.exchange_id, actor_user_id="alice")
     ) == 1
+
+
+# --- aggregate has_restrictions -----------------------------------------------
+
+
+def test_has_restrictions_aggregate_only(env):
+    ex, a, b = _ex_with_two(env)
+    svc = env["participant_service"]
+    # No restrictions yet — everyone with roster access sees False.
+    assert svc.has_restrictions(ex.exchange_id, actor_user_id="org") is False
+    assert svc.has_restrictions(ex.exchange_id, actor_user_id="alice") is False
+
+    svc.add_restriction(
+        ex.exchange_id, actor_user_id="alice",
+        giver_participant_id=a.participant_id,
+        recipient_participant_id=b.participant_id,
+    )
+    svc.add_restriction(
+        ex.exchange_id, actor_user_id="bob",
+        giver_participant_id=b.participant_id,
+        recipient_participant_id=a.participant_id,
+    )
+    # Boolean only — two restrictions still yield True, never a count.
+    assert svc.has_restrictions(ex.exchange_id, actor_user_id="org") is True
+    assert svc.has_restrictions(ex.exchange_id, actor_user_id="alice") is True
+    assert svc.has_restrictions(ex.exchange_id, actor_user_id="bob") is True
+
+
+def test_has_restrictions_denies_outsiders(env):
+    ex, a, b = _ex_with_two(env)
+    svc = env["participant_service"]
+    svc.add_restriction(
+        ex.exchange_id, actor_user_id="alice",
+        giver_participant_id=a.participant_id,
+        recipient_participant_id=b.participant_id,
+    )
+    with pytest.raises(UnauthorizedError):
+        svc.has_restrictions(ex.exchange_id, actor_user_id="carol")
+    # Non-JOINED participant (dropped out) loses roster access too.
+    svc.leave_exchange(ex.exchange_id, a.participant_id, actor_user_id="alice")
+    with pytest.raises(UnauthorizedError):
+        svc.has_restrictions(ex.exchange_id, actor_user_id="alice")
+    # Organizer keeps aggregate access regardless of participation.
+    assert svc.has_restrictions(ex.exchange_id, actor_user_id="org") is True
+
+
+def test_organizer_only_cannot_create_restrictions(env):
+    # ORGANIZER_ONLY organizer has no participant record: they cannot be
+    # a giver, and cannot delete through the participant path either.
+    ex, a, b = _ex_with_two(env)
+    svc = env["participant_service"]
+    with pytest.raises(UnauthorizedError):
+        svc.add_restriction(
+            ex.exchange_id, actor_user_id="org",
+            giver_participant_id=a.participant_id,
+            recipient_participant_id=b.participant_id,
+        )
+    with pytest.raises(UnauthorizedError):
+        svc.remove_restriction(
+            ex.exchange_id, actor_user_id="org",
+            recipient_participant_id=b.participant_id,
+        )
+    # Organizer-player CAN manage restrictions for their own record only.
+    ex2 = env["exchange_service"].create_exchange(
+        organizer_id="org", name="Y", budget_amount=10.0, currency="USD",
+        exchange_date=FUTURE,
+        organizer_mode=OrganizerParticipationMode.ORGANIZER_AND_PARTICIPANT,
+        exchange_id="ex-op4", created_at=NOW,
+    )
+    env["exchange_service"].transition_status(
+        ex2.exchange_id, actor_user_id="org", target=ExchangeStatus.OPEN
+    )
+    org_p = svc.list_participants(ex2.exchange_id, actor_user_id="org")[0]
+    alice2 = svc.join_exchange(ex2.exchange_id, user_id="alice")
+    svc.add_restriction(
+        ex2.exchange_id, actor_user_id="org",
+        giver_participant_id=org_p.participant_id,
+        recipient_participant_id=alice2.participant_id,
+    )
+    own = svc.list_restrictions(ex2.exchange_id, actor_user_id="org")
+    assert [r.recipient_id for r in own] == [alice2.participant_id]
+    # Cannot create a restriction "as" another participant.
+    with pytest.raises(UnauthorizedError):
+        svc.add_restriction(
+            ex2.exchange_id, actor_user_id="org",
+            giver_participant_id=alice2.participant_id,
+            recipient_participant_id=org_p.participant_id,
+        )
+
+
+# --- roster display names -----------------------------------------------------
+
+
+def test_display_names_resolve_via_user_profiles(env):
+    ex = open_exchange(env)
+    svc = env["participant_service"]
+    svc.join_exchange(ex.exchange_id, user_id="alice")
+    svc.join_exchange(ex.exchange_id, user_id="bob")
+    names = svc.participant_display_names(
+        ex.exchange_id, actor_user_id="org"
+    )
+    assert len(names) == 2
+    assert set(names.values()) == {"Alice", "Bob"}
+    # Keys are participant IDs — user IDs/emails never appear.
+    for pid in names:
+        assert pid != "alice" and pid != "bob"
+        assert "@" not in pid
+
+
+def test_display_names_fallback_when_user_record_missing(env):
+    ex = open_exchange(env)
+    svc = env["participant_service"]
+    p = svc.join_exchange(ex.exchange_id, user_id="alice")
+    env["users"]._users.pop(p.user_id)  # orphan the user record
+    names = svc.participant_display_names(
+        ex.exchange_id, actor_user_id="org"
+    )
+    assert names[p.participant_id] == "Unnamed participant"
+
+
+def test_display_names_duplicate_names_allowed(env):
+    env["users"].add(User("dave", "dave@example.com", "Alice", NOW))
+    ex = open_exchange(env)
+    svc = env["participant_service"]
+    svc.join_exchange(ex.exchange_id, user_id="alice")
+    svc.join_exchange(ex.exchange_id, user_id="dave")
+    names = svc.participant_display_names(
+        ex.exchange_id, actor_user_id="org"
+    )
+    assert sorted(names.values()) == ["Alice", "Alice"]
+
+
+def test_display_names_denied_for_outsider(env):
+    ex = open_exchange(env)
+    svc = env["participant_service"]
+    svc.join_exchange(ex.exchange_id, user_id="alice")
+    with pytest.raises(UnauthorizedError):
+        svc.participant_display_names(
+            ex.exchange_id, actor_user_id="mallory"
+        )
+    # Organizer-only has no participant record but IS the organizer —
+    # roster access (and therefore names) is allowed.
+    names = svc.participant_display_names(
+        ex.exchange_id, actor_user_id="org"
+    )
+    assert names

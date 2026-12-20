@@ -53,6 +53,14 @@ class InMemoryParticipantRepository(ParticipantRepository):
                 if ex == exchange_id
             )
 
+    def list_by_user(self, user_id: str) -> tuple[Participant, ...]:
+        with self._lock:
+            return tuple(
+                p
+                for p in self._participants.values()
+                if p.user_id == user_id
+            )
+
     def update_status(
         self,
         exchange_id: str,

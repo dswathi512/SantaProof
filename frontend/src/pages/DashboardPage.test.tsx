@@ -28,6 +28,9 @@ const endpoints = vi.hoisted(() => ({
   updateParticipantStatus: vi.fn(),
   listRestrictions: vi.fn(),
   addRestriction: vi.fn(),
+  listJoinedExchanges: vi.fn(),
+  listNotifications: vi.fn(),
+  markNotificationRead: vi.fn(),
 }));
 
 vi.mock('../auth/cognito', () => cognito);
@@ -84,6 +87,9 @@ beforeEach(() => {
   cognito.getAuthUser.mockResolvedValue(authedUser);
   cognito.getAccessToken.mockResolvedValue('tok');
   endpoints.getMe.mockResolvedValue(profile);
+  endpoints.listJoinedExchanges.mockResolvedValue([]);
+  endpoints.listNotifications.mockResolvedValue([]);
+  endpoints.markNotificationRead.mockResolvedValue(undefined);
 });
 
 describe('DashboardPage', () => {
@@ -137,6 +143,77 @@ describe('DashboardPage', () => {
       expect(endpoints.joinExchange).toHaveBeenCalledWith('tok', 'ex-abc123'),
     );
     expect(await screen.findByText('EXCHANGE DETAIL PAGE')).toBeInTheDocument();
+  });
+
+  it('lists joined exchanges separately with the participant role', async () => {
+    endpoints.listMyExchanges.mockResolvedValue([EXCHANGE]);
+    endpoints.listJoinedExchanges.mockResolvedValue([
+      { ...EXCHANGE, exchange_id: 'ex-joined1', name: 'Office Kris Kringle' },
+    ]);
+    renderPage();
+    expect(await screen.findByText('Family Christmas')).toBeInTheDocument();
+    expect(await screen.findByText('Office Kris Kringle')).toBeInTheDocument();
+    expect(screen.getByText('Exchanges I organize')).toBeInTheDocument();
+    expect(screen.getByText('Exchanges I have joined')).toBeInTheDocument();
+    expect(screen.getByText('Participant')).toBeInTheDocument();
+    expect(endpoints.listJoinedExchanges).toHaveBeenCalledWith('tok');
+  });
+
+  it('deduplicates an exchange the user organizes AND joined', async () => {
+    endpoints.listMyExchanges.mockResolvedValue([EXCHANGE]);
+    endpoints.listJoinedExchanges.mockResolvedValue([EXCHANGE]);
+    renderPage();
+    expect(await screen.findByText('Family Christmas')).toBeInTheDocument();
+    // One card only — organized wins, no duplicate in joined section.
+    expect(screen.getAllByText('Family Christmas')).toHaveLength(1);
+    expect(
+      screen.queryByText('Exchanges I have joined'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('still renders organized exchanges when the joined endpoint fails', async () => {
+    endpoints.listMyExchanges.mockResolvedValue([EXCHANGE]);
+    endpoints.listJoinedExchanges.mockRejectedValue(
+      new ApiError(404, 'not_found'),
+    );
+    renderPage();
+    expect(await screen.findByText('Family Christmas')).toBeInTheDocument();
+  });
+
+  it('shows a generic notification and marks it read on click', async () => {
+    endpoints.listMyExchanges.mockResolvedValue([EXCHANGE]);
+    endpoints.listNotifications.mockResolvedValue([
+      {
+        notification_id: 'ntf-1',
+        user_id: 'usr-1',
+        exchange_id: 'ex-abc123',
+        kind: 'assignment_updated',
+        generation: 2,
+        created_at: '2025-12-01T00:00:00Z',
+        read_at: null,
+      },
+    ]);
+    renderPage();
+    const link = await screen.findByRole('link', {
+      name: /your secret santa assignment has been updated/i,
+    });
+    // Generic text only — no recipient, giver or diagnostic details.
+    expect(link).toHaveTextContent('Family Christmas');
+    fireEvent.click(link);
+    await waitFor(() =>
+      expect(endpoints.markNotificationRead).toHaveBeenCalledWith(
+        'tok',
+        'ntf-1',
+      ),
+    );
+  });
+
+  it('does not render the notifications section when there are none', async () => {
+    endpoints.listMyExchanges.mockResolvedValue([EXCHANGE]);
+    endpoints.listNotifications.mockResolvedValue([]);
+    renderPage();
+    await screen.findByText('Family Christmas');
+    expect(screen.queryByText('Notifications')).not.toBeInTheDocument();
   });
 
   it('surfaces a duplicate-participation error on join', async () => {

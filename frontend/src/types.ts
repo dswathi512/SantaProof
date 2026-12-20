@@ -54,6 +54,9 @@ export interface Participant {
   exchange_id: string;
   participation_status: ParticipantStatus;
   joined_at: string;
+  /** Roster-only recognition label resolved from the user's profile.
+   *  Present on GET /participants responses; never an identifier. */
+  display_name?: string | null;
 }
 
 export interface Restriction {
@@ -96,6 +99,57 @@ export interface GiftProgress {
   personalized: boolean | null;
 }
 
+/** Organizer-safe aggregate of gift progress — counts by status only,
+ *  never participant IDs or per-person records. */
+export interface GiftProgressSummary {
+  has_active_draw: boolean;
+  total: number;
+  by_status: Record<GiftStatus, number>;
+}
+
+export type RecoveryProposalStatus =
+  | 'pending'
+  | 'activated'
+  | 'rejected'
+  | 'stale';
+
+/** Organizer-safe view of a pending recovery proposal — metadata and
+ *  the RecoveryResult summary only; never assignment mappings. */
+export interface PendingRecoveryProposal {
+  proposal_id: string;
+  attempt: number;
+  status: RecoveryProposalStatus;
+  dropped_participant_id: string;
+  base_generation: number;
+  plan_generation: number;
+  changed_count: number;
+  privacy_risk: PrivacyRisk;
+  purchase_disruption: PurchaseDisruption;
+  requires_organizer_approval: boolean;
+  result: RecoveryResult;
+  created_at: string;
+}
+
+/** Metadata-only history entry — no proposal payload or assignments. */
+export interface RecoveryProposalHistoryEntry {
+  exchange_id: string;
+  proposal_id: string;
+  attempt: number;
+  status: RecoveryProposalStatus;
+  dropped_participant_id: string;
+  base_version: number;
+  base_generation: number;
+  result: RecoveryResult;
+  created_at: string;
+  resolved_at: string | null;
+  roster_version: number | null;
+}
+
+export interface RecoveryProposalStatusResponse {
+  pending: PendingRecoveryProposal | null;
+  history: RecoveryProposalHistoryEntry[];
+}
+
 /** Participant-safe view of the caller's OWN assignment — the only
  *  assignment shape the API exposes. No giver id, no full mapping. */
 export interface MyAssignment {
@@ -113,4 +167,27 @@ export interface RecoveryResult {
   gift_issues: string[];
   privacy_exceptions: string[];
   requires_organizer_approval: boolean;
+}
+
+/** Participant-safe dropout outcome — status and generation ONLY.
+ *  The backend never sends recovery diagnostics (changed counts, gift
+ *  issues, privacy risk, purchase disruption) to the dropped
+ *  participant; those stay organizer-only on RecoveryResult. */
+export interface DropoutOutcome {
+  status: RecoveryStatus;
+  generation: number;
+}
+
+export type NotificationKind = 'assignment_updated';
+
+/** In-app notification — generic participant-safe content only.
+ *  Never contains assignment mappings, recipients or diagnostics. */
+export interface Notification {
+  notification_id: string;
+  user_id: string;
+  exchange_id: string;
+  kind: NotificationKind;
+  generation: number;
+  created_at: string;
+  read_at: string | null;
 }

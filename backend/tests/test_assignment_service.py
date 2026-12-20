@@ -12,6 +12,7 @@ from models import (
     ExchangeStatus,
     OrganizerParticipationMode,
     ParticipantStatus,
+    Restriction,
     User,
     WishlistItem,
 )
@@ -428,6 +429,7 @@ def test_no_organizer_mapping_method(env):
     # return the full mapping or enumerate assignments.
     assert public == {
         "run_initial_draw",
+        "run_redraw",
         "get_my_assignment",
         "get_assigned_recipient_wishlist",
     }
@@ -687,3 +689,85 @@ def test_draw_via_unit_of_work_repeat_rejected(env):
     svc.run_initial_draw(ex.exchange_id, actor_user_id="org", seed=1)
     with pytest.raises(InvalidLifecycleTransitionError):
         svc.run_initial_draw(ex.exchange_id, actor_user_id="org", seed=1)
+
+
+# --- dummy participants in the draw ------------------------------------------
+
+
+def test_draw_includes_dummy_marked_participants(env):
+    """Dummy-seeded participants (dummy- user_ids, prt-dummy- ids) are
+    ordinary JOINED roster rows — the real matching engine treats them
+    identically to real participants."""
+    ex = open_exchange(env)
+    for u in ("alice", "bob", "carol"):
+        join(env, ex, u)
+    # Mirror what scripts/seed_dummies.py writes: dummy user + participant.
+    env["users"].add(User("dummy-a1b2c3", "dummy-a1b2c3@santaproof.test",
+                          "Dummy One", NOW))
+    env["users"].add(User("dummy-d4e5f6", "dummy-d4e5f6@santaproof.test",
+                          "Dummy Two", NOW))
+    env["participant_service"].join_exchange(
+        ex.exchange_id, user_id="dummy-a1b2c3",
+        participant_id="prt-dummy-a1b2c3",
+    )
+    env["participant_service"].join_exchange(
+        ex.exchange_id, user_id="dummy-d4e5f6",
+        participant_id="prt-dummy-d4e5f6",
+    )
+    env["assignment_service"].run_initial_draw(
+        ex.exchange_id, actor_user_id="org", seed=7
+    )
+    gen = env["assignments"].get_generation(ex.exchange_id, 1)
+    pids = {p.participant_id for p in env["participants"].list_by_exchange(
+        ex.exchange_id)}
+    assert len(gen) == len(pids) == 5
+    # Everyone gives and receives exactly once; no self-assignments.
+    assert {a.giver_id for a in gen} == pids
+    assert {a.recipient_id for a in gen} == pids
+    assert all(a.giver_id != a.recipient_id for a in gen)
+    assert len({a.recipient_id for a in gen}) == len(gen)
+    # Dummy participants are in the mapping like anyone else.
+    assert "prt-dummy-a1b2c3" in {a.giver_id for a in gen}
+    assert "prt-dummy-d4e5f6" in {a.recipient_id for a in gen}
+
+
+def test_draw_with_dummy_and_impossible_restriction_fails_safely(env):
+    """Restrictions involving dummy participants are enforced by the
+    same engine; an impossible combination fails with a clean error and
+    persists nothing."""
+    ex = open_exchange(env)
+    join(env, ex, "alice")
+    join(env, ex, "bob")
+    env["users"].add(User("dummy-ff00", "dummy-ff00@santaproof.test",
+                          "Dummy", NOW))
+    dummy = env["participant_service"].join_exchange(
+        ex.exchange_id, user_id="dummy-ff00",
+        participant_id="prt-dummy-ff00",
+    )
+    alice = next(p for p in env["participants"].list_by_exchange(
+        ex.exchange_id) if p.user_id == "alice")
+    bob = next(p for p in env["participants"].list_by_exchange(
+        ex.exchange_id) if p.user_id == "bob")
+    # alice cannot give to bob AND bob cannot give to alice AND alice
+    # cannot give to the dummy, while the dummy cannot give to alice —
+    # with 3 participants this leaves alice with only herself as a
+    # valid recipient: infeasible.
+    for giver, recip in (
+        (alice, bob), (bob, alice), (alice, dummy), (dummy, alice),
+    ):
+        env["restrictions"].add(
+            Restriction(
+                exchange_id=ex.exchange_id,
+                giver_id=giver.participant_id,
+                recipient_id=recip.participant_id,
+            )
+        )
+    with pytest.raises(InfeasibleDrawError):
+        env["assignment_service"].run_initial_draw(
+            ex.exchange_id, actor_user_id="org", seed=3
+        )
+    # Nothing persisted: no generations, exchange still OPEN.
+    assert env["assignments"].list_generations(ex.exchange_id) == ()
+    assert env["exchanges"].get(ex.exchange_id).status is (
+        ExchangeStatus.OPEN
+    )

@@ -40,7 +40,9 @@ from repositories import (
     ConsistencyError,
     ExchangeRepository,
     NotFoundError,
+    NotificationRepository,
     ParticipantRepository,
+    PendingRecoveryRepository,
     RestrictionRepository,
     UnitOfWork,
     VersionConflictError,
@@ -48,6 +50,7 @@ from repositories import (
 )
 
 from ._authz import require_joined_participant, require_organizer
+from ._notify import announce_assignment_changes
 from .errors import (
     AssignmentsUnavailableError,
     ConcurrentModificationError,
@@ -55,7 +58,9 @@ from .errors import (
     ExchangeNotFoundError,
     InfeasibleDrawError,
     InvalidLifecycleTransitionError,
+    NoActiveGenerationError,
     OrphanedGenerationError,
+    RecoveryPendingError,
 )
 
 
@@ -83,6 +88,8 @@ class AssignmentService:
         assignments: AssignmentRepository,
         wishlists: WishlistRepository,
         unit_of_work: UnitOfWork | None = None,
+        proposals: PendingRecoveryRepository | None = None,
+        notifications: NotificationRepository | None = None,
     ) -> None:
         self._exchanges = exchanges
         self._participants = participants
@@ -90,6 +97,8 @@ class AssignmentService:
         self._assignments = assignments
         self._wishlists = wishlists
         self._uow = unit_of_work
+        self._proposals = proposals
+        self._notifications = notifications
 
     # -- organizer: initial draw ----------------------------------------------
 
@@ -201,6 +210,125 @@ class AssignmentService:
                     "orphaned and require reconciliation before any retry"
                 )
             ) from exc
+        return updated
+
+    # -- organizer: manual full redraw -----------------------------------------
+
+    def run_redraw(
+        self,
+        exchange_id: str,
+        *,
+        actor_user_id: str,
+        seed: int | None = None,
+    ) -> Exchange:
+        """Organizer-only manual full redraw after a dropout whose
+        recovery was rejected or could not produce a plan.
+
+        Runs the standard initial-draw engine over the CURRENT JOINED
+        roster as a brand-new generation. Previously stored generations
+        are retained untouched — a redraw never erases or rewrites
+        earlier revealed assignments; readers only ever see the
+        ``active_generation`` pointer. Blocked while a recovery
+        proposal is pending (approve/reject/retry first).
+
+        ``seed`` exists for deterministic tests only; the HTTP layer
+        must not accept it.
+        """
+        exchange = self._require_exchange(exchange_id)
+        require_organizer(exchange, actor_user_id)
+        if exchange.status not in (
+            ExchangeStatus.CLOSED,
+            ExchangeStatus.COMPLETED,
+        ):
+            raise InvalidLifecycleTransitionError(
+                f"redraw requires a CLOSED or COMPLETED exchange, got "
+                f"{exchange.status.value!r}"
+            )
+        if exchange.active_generation is None:
+            raise NoActiveGenerationError(
+                f"exchange {exchange_id!r} has no active assignment "
+                "generation to redraw"
+            )
+        if self._proposals is not None:
+            try:
+                self._proposals.get_pending(exchange_id)
+            except NotFoundError:
+                pass
+            else:
+                raise RecoveryPendingError(
+                    f"exchange {exchange_id!r} has a pending recovery "
+                    "proposal; resolve it before redrawing"
+                )
+
+        previous_generation = exchange.active_generation
+        stored = self._assignments.list_generations(exchange_id)
+        generation = max([previous_generation, *stored]) + 1
+        participants = self._participants.list_by_exchange(exchange_id)
+        restrictions = self._restrictions.list_by_exchange(exchange_id)
+
+        try:
+            produced = initial_draw(
+                exchange_id,
+                participants,
+                restrictions,
+                generation=generation,
+                seed=seed,
+            )
+        except (InfeasibleMatchingError, ValueError, TypeError) as exc:
+            raise InfeasibleDrawError(
+                f"redraw failed for exchange {exchange_id!r}: {exc}"
+            ) from exc
+
+        active_ids = active_participant_ids(participants)
+        validate_matching(
+            produced,
+            exchange_id=exchange_id,
+            generation=generation,
+            active_participant_ids=active_ids,
+            restrictions=restrictions,
+        )
+
+        updated = replace(
+            exchange,
+            active_generation=generation,
+            version=exchange.version + 1,
+        )
+        try:
+            if self._uow is not None:
+                self._uow.assignments.replace_generation(
+                    exchange_id, generation, produced
+                )
+                self._uow.exchanges.update(
+                    updated, expected_version=exchange.version
+                )
+                self._uow.commit()
+            else:
+                self._assignments.replace_generation(
+                    exchange_id, generation, produced
+                )
+                self._exchanges.update(
+                    updated, expected_version=exchange.version
+                )
+        except (VersionConflictError, ConsistencyError) as exc:
+            raise ConcurrentModificationError(
+                f"exchange {exchange_id!r} changed during the redraw; "
+                "the exchange update was rejected"
+                + (
+                    ""
+                    if self._uow is not None
+                    else ". If assignments were persisted they are now "
+                    "orphaned and require reconciliation before any retry"
+                )
+            ) from exc
+        if self._notifications is not None:
+            announce_assignment_changes(
+                notifications=self._notifications,
+                participants=self._participants,
+                assignments=self._assignments,
+                exchange_id=exchange_id,
+                previous_generation=previous_generation,
+                new_assignments=tuple(produced),
+            )
         return updated
 
     # -- participant-facing reads ----------------------------------------------

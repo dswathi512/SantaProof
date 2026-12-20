@@ -15,6 +15,7 @@ from models import (
     Participant,
     ParticipantStatus,
     RecoveryProposalStatus,
+    Restriction,
 )
 from repositories.dynamodb.tables import create_tables, tables_from_resource
 from repositories.dynamodb.unit_of_work import DynamoUnitOfWork
@@ -247,6 +248,33 @@ def test_roster_version_bump_atomic(env):
     item = tables.exchanges.get_item(Key={"exchange_id": "ex-1"})["Item"]
     assert item["roster_version"] == 1
     assert item["version"] == 1
+
+
+def test_restriction_delete_commits_transaction(env):
+    tables, _, _ = env
+    uow = _uow(env)
+    uow.exchanges.add(_exchange())
+    uow.restrictions.add(
+        Restriction(exchange_id="ex-1", giver_id="p1", recipient_id="p2")
+    )
+    uow.restrictions.add(
+        Restriction(exchange_id="ex-1", giver_id="p2", recipient_id="p1")
+    )
+    uow.commit()
+    key = {"exchange_id": "ex-1", "pair_key": "p1#p2"}
+    assert "Item" in tables.restrictions.get_item(Key=key)
+
+    uow2 = _uow(env)
+    uow2.restrictions.delete("ex-1", "p1", "p2")
+    uow2.bump_roster_version("ex-1")
+    uow2.commit()
+    assert "Item" not in tables.restrictions.get_item(Key=key)
+    # Reverse direction and roster bump both applied.
+    assert "Item" in tables.restrictions.get_item(
+        Key={"exchange_id": "ex-1", "pair_key": "p2#p1"}
+    )
+    item = tables.exchanges.get_item(Key={"exchange_id": "ex-1"})["Item"]
+    assert item["roster_version"] == 1
 
 
 def test_roster_bump_with_exchange_put_rejected(env):

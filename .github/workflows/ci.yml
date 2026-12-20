@@ -17,7 +17,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install dependencies
-        run: pip install pytest pytest-cov ruff
+        # Editable install pulls runtime deps (boto3, cryptography);
+        # --group dev adds pytest, pytest-cov, ruff and
+        # moto[dynamodb,kms] used by the test suite (PEP 735 groups
+        # need pip >= 25.1, hence the upgrade).
+        run: |
+          python -m pip install --upgrade pip
+          pip install --group dev -e .
       - name: Lint
         run: ruff check .
       - name: Test

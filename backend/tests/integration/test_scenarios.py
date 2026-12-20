@@ -501,7 +501,6 @@ def test_g_truncated_with_candidate_requires_approval(env, monkeypatch):
     )
     # truncated search can never silently succeed
     assert result.status is RecoveryStatus.REQUIRES_APPROVAL
-    assert result.requires_organizer_approval is True
     assert active_generation(env, ex) == 1
     assert stored_generations(env, ex) == (1,)
     # approve -> gen 2 active with exactly the remaining roster

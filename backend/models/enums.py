@@ -77,3 +77,13 @@ class RecoveryProposalStatus(StrEnum):
     ACTIVATED = "activated"
     REJECTED = "rejected"
     STALE = "stale"
+
+
+class NotificationKind(StrEnum):
+    """In-app notification types.
+
+    Notifications carry only generic, participant-safe text — never
+    assignment mappings, recipient identities or recovery diagnostics.
+    """
+
+    ASSIGNMENT_UPDATED = "assignment_updated"

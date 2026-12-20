@@ -8,6 +8,7 @@ import AssignmentPage from './pages/AssignmentPage';
 import CreateExchangePage from './pages/CreateExchangePage';
 import DashboardPage from './pages/DashboardPage';
 import ExchangeDetailPage from './pages/ExchangeDetailPage';
+import JoinPage from './pages/JoinPage';
 import RecoveryPage from './pages/RecoveryPage';
 import WishlistPage from './pages/WishlistPage';
 import LandingPage from './pages/LandingPage';
@@ -130,6 +131,14 @@ export default function App() {
             }
           />
           <Route path="/welcome" element={<WelcomeRoute />} />
+          <Route
+            path="/join/:exchangeId"
+            element={
+              <RequireAuth>
+                <JoinPage />
+              </RequireAuth>
+            }
+          />
           <Route
             path="/app"
             element={

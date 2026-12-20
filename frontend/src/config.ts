@@ -25,7 +25,10 @@ function env(name: string): string {
   const nodeEnv = (
     globalThis as { process?: { env?: Record<string, string | undefined> } }
   ).process?.env;
-  return meta?.[name] ?? nodeEnv?.[name] ?? '';
+  // process.env first so test stubs (vi.stubEnv) win over .env-file
+  // values loaded into import.meta.env; in the browser process.env is
+  // absent and import.meta.env (Vite-injected) is used.
+  return nodeEnv?.[name] ?? meta?.[name] ?? '';
 }
 
 export function getConfig(): AppConfig {

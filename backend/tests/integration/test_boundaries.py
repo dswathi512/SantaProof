@@ -127,12 +127,49 @@ def test_h_no_arbitrary_target_ids(env):
 
 def test_h_public_results_carry_no_mapping(env):
     ex = _approval_pending(env, "ex-h3")
-    # pending proposal: no public accessor exists
+    # The only proposal accessor is the organizer-gated, metadata-only
+    # get_proposal_status — it must never expose mappings or internals.
     public = {
         n for n in dir(env["recovery_service"]) if not n.startswith("_")
     }
-    assert not any("pending" in n or "proposal" in n or "plan" in n
-                   or "mapping" in n for n in public)
+    leaky = {
+        n for n in public
+        if ("pending" in n or "plan" in n or "mapping" in n)
+        and n != "get_proposal_status"
+    }
+    assert not leaky
+    # Participants and outsiders cannot read proposal state at all.
+    for user in ("alice", "bob", "dave"):
+        with pytest.raises(UnauthorizedError):
+            env["recovery_service"].get_proposal_status(
+                ex.exchange_id, actor_user_id=user
+            )
+    status = env["recovery_service"].get_proposal_status(
+        ex.exchange_id, actor_user_id="org"
+    )
+    assert status["pending"] is not None
+
+    def _keys(obj):
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                yield k
+                yield from _keys(v)
+        elif isinstance(obj, (list, tuple)):
+            for v in obj:
+                yield from _keys(v)
+
+    # No structural field may carry the assignment mapping, plan
+    # internals or roster signature — only lifecycle metadata and the
+    # organizer-safe RecoveryResult.
+    assert not (
+        {"assignments", "mapping", "plan", "roster_signature"}
+        & set(_keys(status))
+    )
+    blob = repr(status)
+    for p in env["participants"].list_by_exchange(ex.exchange_id):
+        # No user identifiers leak; participant ids appear only via the
+        # roster-visible dropped_participant_id lifecycle field.
+        assert p.user_id not in blob
     # approve returns safe result
     result = env["recovery_service"].approve_recovery(
         ex.exchange_id, actor_user_id="org"

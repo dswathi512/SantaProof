@@ -18,6 +18,7 @@ Key design (approved Phase 6A/6B):
 - ``IdentityLinks``:    HASH ``link_key``
                         (``SUB#{cognito_sub}`` / ``USER#{user_id}`` —
                         two directional records per link)
+- ``Notifications``:     HASH ``user_id``, RANGE ``notification_id``
 """
 
 from __future__ import annotations
@@ -35,9 +36,12 @@ GIFT_PROGRESS = "GiftProgress"
 ASSIGNMENTS = "Assignments"
 RECOVERY_PROPOSALS = "RecoveryProposals"
 IDENTITY_LINKS = "IdentityLinks"
+NOTIFICATIONS = "Notifications"
 
 ORGANIZER_GSI = "OrganizerIdIndex"
 ORGANIZER_GSI_KEY = "organizer_id"
+USER_GSI = "UserIdIndex"
+USER_GSI_KEY = "user_id"
 
 ALL_TABLES = (
     USERS,
@@ -49,6 +53,7 @@ ALL_TABLES = (
     ASSIGNMENTS,
     RECOVERY_PROPOSALS,
     IDENTITY_LINKS,
+    NOTIFICATIONS,
 )
 
 
@@ -102,6 +107,14 @@ def _table_def(name: str) -> dict[str, Any]:
             "AttributeDefinitions": [
                 _attr("exchange_id"),
                 _attr("participant_id"),
+                _attr(USER_GSI_KEY),
+            ],
+            "GlobalSecondaryIndexes": [
+                {
+                    "IndexName": USER_GSI,
+                    "KeySchema": [_key(USER_GSI_KEY)],
+                    "Projection": {"ProjectionType": "ALL"},
+                }
             ],
         },
         RESTRICTIONS: {
@@ -158,6 +171,16 @@ def _table_def(name: str) -> dict[str, Any]:
             "KeySchema": [_key("link_key")],
             "AttributeDefinitions": [_attr("link_key")],
         },
+        NOTIFICATIONS: {
+            "KeySchema": [
+                _key("user_id"),
+                _key("notification_id", "RANGE"),
+            ],
+            "AttributeDefinitions": [
+                _attr("user_id"),
+                _attr("notification_id"),
+            ],
+        },
     }
     spec = defs[name]
     spec["TableName"] = name
@@ -196,6 +219,7 @@ class DynamoTables:
     assignments: Any
     recovery_proposals: Any
     identity_links: Any
+    notifications: Any
 
 
 def tables_from_resource(
@@ -213,4 +237,5 @@ def tables_from_resource(
         assignments=resource.Table(names[ASSIGNMENTS]),
         recovery_proposals=resource.Table(names[RECOVERY_PROPOSALS]),
         identity_links=resource.Table(names[IDENTITY_LINKS]),
+        notifications=resource.Table(names[NOTIFICATIONS]),
     )

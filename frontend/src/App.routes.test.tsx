@@ -37,10 +37,18 @@ const endpoints = vi.hoisted(() => ({
   deleteMyWishlist: vi.fn(),
   getMyAssignment: vi.fn().mockResolvedValue(null),
   getAssignedWishlist: vi.fn().mockResolvedValue(null),
+  getMyGiftProgress: vi.fn().mockResolvedValue(null),
+  putMyGiftProgress: vi.fn(),
+  getGiftProgressSummary: vi.fn().mockResolvedValue(null),
+  listJoinedExchanges: vi.fn().mockResolvedValue([]),
+  listNotifications: vi.fn().mockResolvedValue([]),
+  markNotificationRead: vi.fn().mockResolvedValue(undefined),
+  getRecoveryProposal: vi.fn().mockResolvedValue({ pending: null, history: [] }),
   requestDropout: vi.fn(),
   approveRecovery: vi.fn(),
   rejectRecovery: vi.fn(),
   retryRecovery: vi.fn(),
+  redrawExchange: vi.fn(),
 }));
 
 vi.mock('./auth/cognito', () => cognito);
@@ -160,6 +168,32 @@ describe('route guards', () => {
       await screen.findByText(/christmas surprise is ready/i),
     ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/app/exchanges/ex-1/reveal');
+  });
+
+  it('redirects anonymous visitors from /join/:id to /sign-in', async () => {
+    cognito.getAuthUser.mockResolvedValue(null);
+    setPath('/join/ex-abc123');
+    render(<App />);
+    await waitFor(() =>
+      expect(window.location.pathname).toBe('/sign-in'),
+    );
+  });
+
+  it('reaches the join-invitation route when provisioned', async () => {
+    cognito.getAuthUser.mockResolvedValue(authedUser);
+    cognito.getAccessToken.mockResolvedValue('tok');
+    endpoints.getMe.mockResolvedValue(profile);
+    endpoints.getExchange.mockRejectedValue(
+      new ApiError(404, 'exchange_not_found'),
+    );
+    setPath('/join/ex-abc123');
+    render(<App />);
+    expect(
+      await screen.findByRole('button', { name: /join exchange/i }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/join/ex-abc123');
+    // Opening the link must never join automatically.
+    expect(endpoints.joinExchange).not.toHaveBeenCalled();
   });
 
   it('redirects signed-in users away from /sign-in', async () => {

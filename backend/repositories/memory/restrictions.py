@@ -10,7 +10,7 @@ from __future__ import annotations
 import threading
 
 from models import Restriction
-from repositories.errors import DuplicateError
+from repositories.errors import DuplicateError, NotFoundError
 from repositories.interfaces import RestrictionRepository
 
 
@@ -46,3 +46,15 @@ class InMemoryRestrictionRepository(RestrictionRepository):
                 for (ex, _, _), r in self._restrictions.items()
                 if ex == exchange_id
             )
+
+    def delete(
+        self, exchange_id: str, giver_id: str, recipient_id: str
+    ) -> None:
+        key = (exchange_id, giver_id, recipient_id)
+        with self._lock:
+            if key not in self._restrictions:
+                raise NotFoundError(
+                    f"restriction not found: {giver_id!r} -> "
+                    f"{recipient_id!r} in exchange {exchange_id!r}"
+                )
+            del self._restrictions[key]

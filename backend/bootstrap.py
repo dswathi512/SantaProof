@@ -20,6 +20,7 @@ from repositories import (
     InMemoryExchangeRepository,
     InMemoryGiftProgressRepository,
     InMemoryIdentityLinkRepository,
+    InMemoryNotificationRepository,
     InMemoryParticipantRepository,
     InMemoryPendingRecoveryRepository,
     InMemoryRestrictionRepository,
@@ -32,6 +33,7 @@ from repositories.dynamodb import (
     DynamoExchangeRepository,
     DynamoGiftProgressRepository,
     DynamoIdentityLinkRepository,
+    DynamoNotificationRepository,
     DynamoParticipantRepository,
     DynamoPendingRecoveryRepository,
     DynamoRestrictionRepository,
@@ -44,6 +46,8 @@ from security import EnvelopeCipher
 from services import (
     AssignmentService,
     ExchangeService,
+    GiftService,
+    NotificationService,
     ParticipantService,
     RecoveryService,
     UserService,
@@ -54,6 +58,16 @@ from services import (
 def _service_registry(
     repos: dict[str, Any], unit_of_work: Any = None
 ) -> ServiceRegistry:
+    assignments = AssignmentService(
+        exchanges=repos["exchanges"],
+        participants=repos["participants"],
+        restrictions=repos["restrictions"],
+        unit_of_work=unit_of_work,
+        assignments=repos["assignments"],
+        wishlists=repos["wishlists"],
+        proposals=repos.get("proposals"),
+        notifications=repos.get("notifications"),
+    )
     return ServiceRegistry(
         users=UserService(
             users=repos["users"], identity_links=repos["identity_links"]
@@ -76,13 +90,13 @@ def _service_registry(
             participants=repos["participants"],
             wishlists=repos["wishlists"],
         ),
-        assignments=AssignmentService(
+        assignments=assignments,
+        gifts=GiftService(
             exchanges=repos["exchanges"],
             participants=repos["participants"],
-            restrictions=repos["restrictions"],
+            assignments=assignments,
+            gifts=repos["gifts"],
             unit_of_work=unit_of_work,
-            assignments=repos["assignments"],
-            wishlists=repos["wishlists"],
         ),
         recovery=RecoveryService(
             exchanges=repos["exchanges"],
@@ -93,6 +107,10 @@ def _service_registry(
             gifts=repos["gifts"],
             proposals=repos["proposals"],
             unit_of_work=unit_of_work,
+            notifications=repos.get("notifications"),
+        ),
+        notifications=NotificationService(
+            notifications=repos["notifications"]
         ),
     )
 
@@ -148,6 +166,7 @@ def build_local_handler(
         "assignments": InMemoryAssignmentRepository(),
         "gifts": InMemoryGiftProgressRepository(),
         "proposals": InMemoryPendingRecoveryRepository(),
+        "notifications": InMemoryNotificationRepository(),
     }
     uow = InMemoryUnitOfWork(
         exchanges=repos["exchanges"],
@@ -224,6 +243,7 @@ def build_handler(
         "proposals": DynamoPendingRecoveryRepository(
             tables.recovery_proposals, cipher
         ),
+        "notifications": DynamoNotificationRepository(tables.notifications),
     }
     uow = DynamoUnitOfWork(tables=tables, cipher=cipher)
     resolver = IdentityResolver(

@@ -6,8 +6,10 @@ import { ApiError } from '../api/client';
 import {
   approveRecovery,
   getExchange,
+  getRecoveryProposal,
   listMyExchanges,
   listParticipants,
+  redrawExchange,
   rejectRecovery,
   requestDropout,
   retryRecovery,
@@ -21,12 +23,14 @@ import {
 } from '../components';
 import { Alert } from '../components/auth-ui';
 import { Button, Card } from '../components/ui';
-import { GiftBox, Padlock, Tree } from '../components/decor';
+import { GiftBox, Tree } from '../components/decor';
 import type {
+  DropoutOutcome,
   Exchange,
   Participant,
   PrivacyRisk,
   PurchaseDisruption,
+  RecoveryProposalStatusResponse,
   RecoveryResult,
   RecoveryStatus,
 } from '../types';
@@ -173,14 +177,19 @@ export default function RecoveryPage() {
   const [exchange, setExchange] = useState<Exchange | null>(null);
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [isOrganizer, setIsOrganizer] = useState(false);
+  const [proposal, setProposal] =
+    useState<RecoveryProposalStatusResponse | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
 
   const [confirmingDropout, setConfirmingDropout] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<RecoveryResult | null>(null);
+  const [dropoutResult, setDropoutResult] =
+    useState<DropoutOutcome | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [retryTarget, setRetryTarget] = useState('');
+  const [confirmRedraw, setConfirmRedraw] = useState(false);
 
   const load = useCallback(async () => {
     setState('loading');
@@ -196,6 +205,15 @@ export default function RecoveryPage() {
         () => [] as Participant[],
       );
       setParticipants(roster);
+      if (organized.some((e) => e.exchange_id === ex.exchange_id)) {
+        // Organizer-only proposal state — participants get 403, which
+        // we simply don't render for them.
+        setProposal(
+          await getRecoveryProposal(token, exchangeId).catch(() => null),
+        );
+      } else {
+        setProposal(null);
+      }
       setState('ready');
     } catch (err) {
       if (err instanceof ApiError && err.status === 404) setState('notfound');
@@ -225,7 +243,7 @@ export default function RecoveryPage() {
 
   async function run(
     key: string,
-    fn: (token: string) => Promise<RecoveryResult | void>,
+    fn: (token: string) => Promise<RecoveryResult | DropoutOutcome | void>,
     successNotice?: string,
   ) {
     setBusy(key);
@@ -236,9 +254,19 @@ export default function RecoveryPage() {
       if (!token) throw new ApiError(401, 'unauthenticated');
       const out = await fn(token);
       if (out && typeof out === 'object' && 'status' in out) {
-        setResult(out as RecoveryResult);
+        // Organizer actions return the full aggregate RecoveryResult;
+        // the participant dropout endpoint returns the safe
+        // DropoutOutcome (status + generation only — no diagnostics).
+        if ('privacy_risk' in out) {
+          setDropoutResult(null);
+          setResult(out as RecoveryResult);
+        } else {
+          setResult(null);
+          setDropoutResult(out as DropoutOutcome);
+        }
       } else {
         setResult(null);
+        setDropoutResult(null);
         if (successNotice) setNotice(successNotice);
       }
       setReloadKey((k) => k + 1);
@@ -247,6 +275,26 @@ export default function RecoveryPage() {
     } finally {
       setBusy(null);
       setConfirmingDropout(false);
+    }
+  }
+
+  async function onRedraw() {
+    setBusy('redraw');
+    setError(null);
+    setNotice(null);
+    try {
+      const token = await getToken();
+      if (!token) throw new ApiError(401, 'unauthenticated');
+      await redrawExchange(token, exchangeId);
+      setConfirmRedraw(false);
+      setNotice(
+        'Full redraw complete — a fresh assignment generation is now active for the current participants. Earlier draws remain stored for audit.',
+      );
+      setReloadKey((k) => k + 1);
+    } catch (err) {
+      setError(recoveryError(err));
+    } finally {
+      setBusy(null);
     }
   }
 
@@ -302,6 +350,25 @@ export default function RecoveryPage() {
       {error && <Alert tone="error">{error}</Alert>}
       {notice && <Alert tone="success">{notice}</Alert>}
       {result && <RecoveryResultCard result={result} />}
+      {dropoutResult && (
+        <Card className="border-forest/30 p-5">
+          <div className="flex flex-wrap items-center gap-3">
+            <span
+              className={`inline-flex items-center rounded-full px-3 py-1 font-body text-xs font-extrabold uppercase tracking-wider ring-1 ${RECOVERY_STATUS_STYLES[dropoutResult.status]}`}
+            >
+              {RECOVERY_STATUS_LABELS[dropoutResult.status]}
+            </span>
+            <span className="font-body text-sm font-bold text-burgundy-deep">
+              Generation {dropoutResult.generation}
+            </span>
+          </div>
+          <p className="mt-3 font-body text-sm text-burgundy-deep/75">
+            Your dropout has been recorded. Recovery details are shared only
+            with the organizer — you&apos;ll see your new assignment here
+            once it&apos;s active.
+          </p>
+        </Card>
+      )}
 
       {/* Participant: self-service dropout */}
       {canParticipate && (
@@ -313,7 +380,9 @@ export default function RecoveryPage() {
             Dropping out removes you from the draw and lets everyone else be
             re-matched fairly. If someone already bought your gift, the
             recovery tries to keep changes — and gift purchases — to a
-            minimum. Your assignment stays secret throughout.
+            minimum. When the organizer needs to approve a re-draw, your
+            assignment updates automatically once it&apos;s approved. Your
+            assignment stays secret throughout.
           </p>
           {!recoverable ? (
             <p className="mt-4 rounded-xl border border-cream bg-cream/50 px-4 py-3 font-body text-sm text-burgundy-deep/70">
@@ -371,36 +440,103 @@ export default function RecoveryPage() {
             with a fresh calculation. You&apos;ll only ever see summary
             information — never the assignment mapping.
           </p>
-          <p className="mt-3 flex items-start gap-2 font-body text-xs text-burgundy-deep/60">
-            <Padlock className="mt-0.5 h-4 w-4 shrink-0 text-gold" />
-            Pending proposals can&apos;t be listed yet — the buttons below act
-            on whatever proposal is currently awaiting approval, and the
-            server validates it.
-          </p>
+          {proposal?.pending ? (
+            <Card className="mt-5 border-gold/50 bg-gold/10 p-5">
+              <div className="flex flex-wrap items-center gap-3">
+                <span className="inline-flex items-center rounded-full bg-gold/30 px-3 py-1 font-body text-xs font-extrabold uppercase tracking-wider text-burgundy-deep ring-1 ring-gold/60">
+                  Proposal pending
+                </span>
+                <span className="font-body text-sm font-bold text-burgundy-deep">
+                  Attempt {proposal.pending.attempt} · plan generation{' '}
+                  {proposal.pending.plan_generation}
+                </span>
+              </div>
+              <p className="mt-3 font-body text-sm text-burgundy-deep/80">
+                A participant dropped out and the re-balanced draw is ready
+                for your sign-off. Privacy risk:{' '}
+                {RISK_LABELS[proposal.pending.privacy_risk].toLowerCase()} ·
+                purchase disruption:{' '}
+                {DISRUPTION_LABELS[proposal.pending.purchase_disruption].toLowerCase()}{' '}
+                · {proposal.pending.changed_count} assignment
+                {proposal.pending.changed_count === 1 ? '' : 's'} would
+                change.
+              </p>
+              <p className="mt-1 font-body text-xs text-burgundy-deep/60">
+                Proposed {new Date(proposal.pending.created_at).toLocaleString()}
+              </p>
+              {proposal.pending.result.gift_issues.length > 0 && (
+                <ul className="mt-3 list-disc pl-5 font-body text-sm text-burgundy-deep/80">
+                  {proposal.pending.result.gift_issues.map((issue, i) => (
+                    <li key={i}>{issue}</li>
+                  ))}
+                </ul>
+              )}
+            </Card>
+          ) : (
+            <p className="mt-5 rounded-xl border border-cream bg-cream/50 px-4 py-3 font-body text-sm text-burgundy-deep/70">
+              No recovery proposal is waiting for approval right now.
+            </p>
+          )}
 
-          <div className="mt-5 flex flex-wrap gap-3">
-            <Button
-              disabled={busy !== null}
-              onClick={() =>
-                void run('approve', (t) => approveRecovery(t, exchangeId))
-              }
-            >
-              {busy === 'approve' ? 'Approving…' : 'Approve pending recovery'}
-            </Button>
-            <Button
-              variant="outline"
-              disabled={busy !== null}
-              onClick={() =>
-                void run(
-                  'reject',
-                  (t) => rejectRecovery(t, exchangeId),
-                  'Recovery proposal rejected — the current draw stays active.',
-                )
-              }
-            >
-              {busy === 'reject' ? 'Rejecting…' : 'Reject proposal'}
-            </Button>
-          </div>
+          {proposal?.pending && (
+            <div className="mt-5 flex flex-wrap gap-3">
+              <Button
+                disabled={busy !== null}
+                onClick={() =>
+                  void run('approve', (t) => approveRecovery(t, exchangeId))
+                }
+              >
+                {busy === 'approve' ? 'Approving…' : 'Approve pending recovery'}
+              </Button>
+              <Button
+                variant="outline"
+                disabled={busy !== null}
+                onClick={() =>
+                  void run(
+                    'reject',
+                    (t) => rejectRecovery(t, exchangeId),
+                    'Recovery proposal rejected — the current draw stays active.',
+                  )
+                }
+              >
+                {busy === 'reject' ? 'Rejecting…' : 'Reject proposal'}
+              </Button>
+            </div>
+          )}
+
+          {proposal && proposal.history.length > 0 && (
+            <div className="mt-6 border-t border-cream pt-5">
+              <h3 className="font-body text-sm font-extrabold uppercase tracking-wider text-burgundy-deep/70">
+                Recovery history
+              </h3>
+              <ul className="mt-3 space-y-2">
+                {proposal.history.map((h) => (
+                  <li
+                    key={h.proposal_id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cream bg-cream/40 px-4 py-2.5 font-body text-sm text-burgundy-deep"
+                  >
+                    <span>
+                      Attempt {h.attempt} ·{' '}
+                      {h.status === 'activated'
+                        ? 'activated'
+                        : h.status === 'rejected'
+                          ? 'rejected'
+                          : h.status === 'stale'
+                            ? 'stale'
+                            : 'pending'}{' '}
+                      · generation {h.base_generation} →{' '}
+                      {h.result.generation}
+                    </span>
+                    <span className="text-xs text-burgundy-deep/60">
+                      {new Date(h.created_at).toLocaleDateString()}
+                      {h.resolved_at &&
+                        ` · resolved ${new Date(h.resolved_at).toLocaleDateString()}`}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {droppedParticipants.length > 0 && (
             <div className="mt-6 border-t border-cream pt-5">
@@ -420,8 +556,9 @@ export default function RecoveryPage() {
                     <option value="">Choose…</option>
                     {droppedParticipants.map((p) => (
                       <option key={p.participant_id} value={p.participant_id}>
-                        Participant {p.participant_id.slice(-6)} (dropped{' '}
-                        {new Date(p.joined_at).toLocaleDateString()})
+                        {p.display_name?.trim() ||
+                          `Participant ${p.participant_id.slice(-6)}`}{' '}
+                        (dropped {new Date(p.joined_at).toLocaleDateString()})
                       </option>
                     ))}
                   </select>
@@ -438,6 +575,67 @@ export default function RecoveryPage() {
                   {busy === 'retry' ? 'Recomputing…' : 'Retry recovery'}
                 </Button>
               </div>
+            </div>
+          )}
+
+          {/* Manual full redraw — the organizer's fallback when recovery
+              cannot produce a valid plan or a proposal was rejected.
+              Hidden while a proposal is pending (resolve it first). */}
+          {!proposal?.pending && (
+            <div className="mt-6 border-t border-cream pt-5">
+              <h3 className="font-body text-sm font-extrabold uppercase tracking-wider text-burgundy-deep/70">
+                Full redraw
+              </h3>
+              <p className="mt-2 font-body text-sm leading-relaxed text-burgundy-deep/75">
+                If recovery cannot find a valid plan — or you rejected the
+                proposal — you can run a completely fresh draw for the
+                current participants. Everyone receives a new assignment;
+                earlier draws stay stored for audit and are never
+                rewritten.
+              </p>
+              {confirmRedraw ? (
+                <div className="mt-4 rounded-2xl border border-softred/40 bg-softred/10 p-5">
+                  <p className="font-body text-sm font-bold text-burgundy-deep">
+                    Run a full redraw?
+                  </p>
+                  <p className="mt-1 font-body text-sm text-burgundy-deep/75">
+                    This replaces every current assignment with a new draw.
+                    It cannot be undone.
+                  </p>
+                  {error && (
+                    <p role="alert" className="mt-2 font-body text-sm font-bold text-softred">
+                      {error}
+                    </p>
+                  )}
+                  <div className="mt-4 flex flex-wrap gap-3">
+                    <Button
+                      variant="danger"
+                      disabled={busy !== null}
+                      onClick={() => void onRedraw()}
+                    >
+                      {busy === 'redraw' ? 'Redrawing…' : 'Confirm redraw'}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      disabled={busy !== null}
+                      onClick={() => setConfirmRedraw(false)}
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <Button
+                  variant="outline"
+                  className="mt-4"
+                  onClick={() => {
+                    setError(null);
+                    setConfirmRedraw(true);
+                  }}
+                >
+                  Run full redraw
+                </Button>
+              )}
             </div>
           )}
         </section>

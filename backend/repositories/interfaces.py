@@ -22,6 +22,7 @@ from models import (
     Exchange,
     GiftProgress,
     IdentityLink,
+    Notification,
     Participant,
     ParticipantStatus,
     RecoveryProposal,
@@ -145,6 +146,13 @@ class ParticipantRepository(ABC):
         """List all participants in an exchange."""
 
     @abstractmethod
+    def list_by_user(self, user_id: str) -> tuple[Participant, ...]:
+        """List the user's participant records across ALL exchanges
+        (every status). Backed by the ``UserIdIndex`` GSI — never a
+        table scan. Used for "my joined exchanges" listings; callers
+        filter by ``participation_status`` as needed."""
+
+    @abstractmethod
     def update_status(
         self,
         exchange_id: str,
@@ -170,6 +178,13 @@ class RestrictionRepository(ABC):
     @abstractmethod
     def list_by_exchange(self, exchange_id: str) -> tuple[Restriction, ...]:
         """List all restrictions for an exchange."""
+
+    @abstractmethod
+    def delete(
+        self, exchange_id: str, giver_id: str, recipient_id: str
+    ) -> None:
+        """Remove the directed restriction ``giver_id -> recipient_id``.
+        Raises ``NotFoundError`` if it does not exist."""
 
 
 class WishlistRepository(ABC):
@@ -270,6 +285,33 @@ class GiftProgressRepository(ABC):
     @abstractmethod
     def list_by_exchange(self, exchange_id: str) -> tuple[GiftProgress, ...]:
         """List all gift progress records for an exchange."""
+
+
+class NotificationRepository(ABC):
+    """Stores in-app notifications keyed by ``(user_id, notification_id)``.
+
+    Notifications are user-scoped (never exchange-scoped reads for
+    other users) and carry only generic, participant-safe content.
+    ``notification_id`` is deterministic per event so creation is
+    idempotent: ``add`` raises ``DuplicateError`` for an existing ID
+    and callers treat that as "already delivered".
+    """
+
+    @abstractmethod
+    def add(self, notification: Notification) -> None:
+        """Store a notification. Raises ``DuplicateError`` if the
+        ``(user_id, notification_id)`` pair already exists."""
+
+    @abstractmethod
+    def list_for_user(self, user_id: str) -> tuple[Notification, ...]:
+        """List the user's notifications, newest first."""
+
+    @abstractmethod
+    def mark_read(
+        self, user_id: str, notification_id: str
+    ) -> Notification:
+        """Mark a notification read and return it. Raises
+        ``NotFoundError`` when the pair does not exist."""
 
 
 class PendingRecoveryRepository(ABC):

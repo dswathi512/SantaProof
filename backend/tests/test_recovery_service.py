@@ -249,7 +249,9 @@ def test_dropout_requiring_approval_keeps_old_generation(env):
         ex.exchange_id, actor_user_id="carol"
     )
     assert result.status is RecoveryStatus.REQUIRES_APPROVAL
-    assert result.requires_organizer_approval is True
+    # Diagnostics are organizer-only — the participant outcome carries
+    # status + generation, nothing else.
+    assert set(type(result).__dataclass_fields__) == {"status", "generation"}
     assert active_gen(env, ex) == 1  # unchanged while pending
     assert env["assignments"].list_generations(ex.exchange_id) == (1,)
 
@@ -483,11 +485,9 @@ def test_result_contains_no_mapping(env):
     )
     assert not hasattr(result, "mapping")
     assert not hasattr(result, "assignments")
-    assert set(type(result).__dataclass_fields__) == {
-        "status", "generation", "privacy_risk", "purchase_disruption",
-        "changed_count", "gift_issues", "privacy_exceptions",
-        "requires_organizer_approval",
-    }
+    # Participant-safe outcome: status + generation ONLY — no recovery
+    # diagnostics of any kind.
+    assert set(type(result).__dataclass_fields__) == {"status", "generation"}
 
 
 def test_orphaned_generation_blocks_activation(env):
@@ -525,7 +525,6 @@ def test_gift_metadata_drives_approval(env):
         ex.exchange_id, actor_user_id="carol"
     )
     assert result.status is RecoveryStatus.SUCCESS
-    assert result.requires_organizer_approval is False
 
 
 # --- assignment-read validity after dropout ---------------------------------------
@@ -990,3 +989,39 @@ def test_uow_approve_fails_when_dropped_status_changed(env, monkeypatch):
     assert env["assignments"].list_generations(ex.exchange_id) == (1,)
     pending = env["proposals"].get_pending(ex.exchange_id)
     assert pending.status is RecoveryProposalStatus.PENDING
+
+
+def test_gift_progress_written_via_gift_service_drives_recovery(env):
+    """Integration: progress persisted through GiftService.update (the
+    real HTTP-path write) is consumed by plan_recovery's
+    purchase_disruption evaluation — not just repo-seeded fixtures."""
+    from services import GiftService
+
+    ex = drawn(env)  # alice, bob, carol
+    gift_service = GiftService(
+        exchanges=env["exchanges"],
+        participants=env["participants"],
+        assignments=env["assignment_service"],
+        gifts=env["gifts"],
+    )
+    # Alice marks her gift purchased + personalized via the service.
+    progress = gift_service.update_my_gift_progress(
+        ex.exchange_id, actor_user_id="alice",
+        status=GiftStatus.PURCHASED, personalized=True,
+    )
+    # Stored under her participant_id — the same key recovery reads.
+    assert progress.giver_id == pid(env, ex, "alice")
+
+    result = env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    # The personalized purchased gift forces organizer approval —
+    # identical outcome to the repo-seeded _approval_scenario.
+    assert result.status is RecoveryStatus.REQUIRES_APPROVAL
+    # Diagnostics remain organizer-only — read them from the pending
+    # proposal, never from the participant outcome.
+    pending = env["proposals"].get_pending(ex.exchange_id)
+    assert pending.result.requires_organizer_approval is True
+    assert pending.result.purchase_disruption.value in (
+        "low", "medium", "high",
+    )

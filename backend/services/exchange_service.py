@@ -164,6 +164,32 @@ class ExchangeService:
     def list_exchanges_by_organizer(self, organizer_id: str) -> tuple[Exchange, ...]:
         return self._exchanges.list_by_organizer(organizer_id)
 
+    def list_joined_exchanges(
+        self, actor_user_id: str
+    ) -> tuple[Exchange, ...]:
+        """Exchanges where the actor holds a JOINED participant record.
+
+        Resolved via the ``UserIdIndex`` GSI (``list_by_user``) — no
+        table scans. Only currently-JOINED participation grants access;
+        DROPPED_OUT/REMOVED records are excluded. One record per
+        (exchange, user) means no duplicates; an organizer who also
+        participates appears here AND in their organized list — the
+        caller merges by ``exchange_id``."""
+        seen: set[str] = set()
+        result: list[Exchange] = []
+        for p in self._participants.list_by_user(actor_user_id):
+            if (
+                p.participation_status is not ParticipantStatus.JOINED
+                or p.exchange_id in seen
+            ):
+                continue
+            seen.add(p.exchange_id)
+            try:
+                result.append(self._exchanges.get(p.exchange_id))
+            except NotFoundError:
+                continue  # orphaned participant row — skip, never 500
+        return tuple(result)
+
     # -- updates ------------------------------------------------------------
 
     def update_settings(

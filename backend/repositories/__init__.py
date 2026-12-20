@@ -17,6 +17,7 @@ from .interfaces import (
     ExchangeRepository,
     GiftProgressRepository,
     IdentityLinkRepository,
+    NotificationRepository,
     ParticipantRepository,
     PendingRecoveryRepository,
     RestrictionRepository,
@@ -28,6 +29,7 @@ from .memory.assignments import InMemoryAssignmentRepository
 from .memory.exchanges import InMemoryExchangeRepository
 from .memory.gifts import InMemoryGiftProgressRepository
 from .memory.identity_links import InMemoryIdentityLinkRepository
+from .memory.notifications import InMemoryNotificationRepository
 from .memory.participants import InMemoryParticipantRepository
 from .memory.proposals import InMemoryPendingRecoveryRepository
 from .memory.restrictions import InMemoryRestrictionRepository
@@ -46,6 +48,7 @@ __all__ = [
     "InMemoryExchangeRepository",
     "InMemoryGiftProgressRepository",
     "InMemoryIdentityLinkRepository",
+    "InMemoryNotificationRepository",
     "InMemoryParticipantRepository",
     "InMemoryPendingRecoveryRepository",
     "InMemoryRestrictionRepository",
@@ -53,6 +56,7 @@ __all__ = [
     "InMemoryUserRepository",
     "InMemoryWishlistRepository",
     "NotFoundError",
+    "NotificationRepository",
     "ParticipantRepository",
     "PendingRecoveryRepository",
     "RepositoryError",

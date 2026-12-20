@@ -14,6 +14,7 @@ from .assignments import DynamoAssignmentRepository
 from .exchanges import DynamoExchangeRepository
 from .gifts import DynamoGiftProgressRepository
 from .identity_links import DynamoIdentityLinkRepository
+from .notifications import DynamoNotificationRepository
 from .participants import DynamoParticipantRepository
 from .proposals import DynamoPendingRecoveryRepository, proposal_id_for_attempt
 from .restrictions import DynamoRestrictionRepository
@@ -31,6 +32,7 @@ __all__ = [
     "DynamoExchangeRepository",
     "DynamoGiftProgressRepository",
     "DynamoIdentityLinkRepository",
+    "DynamoNotificationRepository",
     "DynamoParticipantRepository",
     "DynamoPendingRecoveryRepository",
     "DynamoRestrictionRepository",

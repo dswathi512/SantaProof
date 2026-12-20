@@ -45,6 +45,7 @@ from .errors import (
     InvalidParticipantTransitionError,
     InvalidRestrictionError,
     ParticipantNotFoundError,
+    RestrictionNotFoundError,
     UnauthorizedError,
     UserNotFoundError,
 )
@@ -102,6 +103,31 @@ class ParticipantService:
         require_roster_access(exchange, self._participants, actor_user_id)
         return self._participants.list_by_exchange(exchange_id)
 
+    # Display names are for RECOGNITION ONLY — never authorization.
+    # They come from the canonical ``User.display_name`` set at
+    # provisioning; a missing user record falls back to a neutral label
+    # rather than leaking anything or failing the roster.
+    FALLBACK_DISPLAY_NAME = "Unnamed participant"
+
+    def participant_display_names(
+        self, exchange_id: str, *, actor_user_id: str
+    ) -> dict[str, str]:
+        """Map ``participant_id`` -> display name for the roster.
+
+        Same authorization as ``list_participants`` (organizer or JOINED
+        participant). Only ``display_name`` leaves this method — user
+        IDs, emails and other profile fields never do."""
+        exchange = self._require_exchange(exchange_id)
+        require_roster_access(exchange, self._participants, actor_user_id)
+        names: dict[str, str] = {}
+        for p in self._participants.list_by_exchange(exchange_id):
+            try:
+                name = self._users.get(p.user_id).display_name.strip()
+            except NotFoundError:
+                name = ""
+            names[p.participant_id] = name or self.FALLBACK_DISPLAY_NAME
+        return names
+
     def get_participant(
         self, exchange_id: str, participant_id: str, *, actor_user_id: str
     ) -> Participant:
@@ -117,6 +143,19 @@ class ParticipantService:
                 f"participant not found in exchange {exchange_id!r}: "
                 f"{participant_id!r}"
             ) from None
+
+    def get_my_participant(
+        self, exchange_id: str, *, actor_user_id: str
+    ) -> Participant:
+        """Return the caller's own participant record in this exchange.
+
+        Resolved entirely from the authenticated identity — no
+        client-supplied participant or user ID is accepted. Only JOINED
+        participants resolve; everyone else gets UnauthorizedError."""
+        self._require_exchange(exchange_id)
+        return require_joined_participant(
+            self._participants, exchange_id, actor_user_id
+        )
 
     # -- joining / leaving -----------------------------------------------------
 
@@ -308,6 +347,70 @@ class ParticipantService:
             for r in self._restrictions.list_by_exchange(exchange_id)
             if r.giver_id == actor_participant.participant_id
         )
+
+    def has_restrictions(
+        self, exchange_id: str, *, actor_user_id: str
+    ) -> bool:
+        """Aggregate-only indicator: True when ANY restriction exists in
+        the exchange. Authorized for the organizer or a roster-access
+        (JOINED) participant via ``require_roster_access``. Returns a
+        bare boolean — never counts, givers, recipients or pairings."""
+        exchange = self._require_exchange(exchange_id)
+        require_roster_access(exchange, self._participants, actor_user_id)
+        return bool(self._restrictions.list_by_exchange(exchange_id))
+
+    def remove_restriction(
+        self,
+        exchange_id: str,
+        *,
+        actor_user_id: str,
+        recipient_participant_id: str,
+    ) -> None:
+        """Delete one of the actor's own restrictions.
+
+        The giver is always the caller's resolved participant record —
+        a participant can only remove restrictions they created. The
+        recipient must be a participant of this exchange, self-targets
+        are rejected, and the same DRAFT/OPEN lifecycle window as
+        ``add_restriction`` applies."""
+        exchange = self._require_exchange(exchange_id)
+        actor = require_joined_participant(
+            self._participants, exchange_id, actor_user_id
+        )
+        self.get_participant(
+            exchange_id,
+            recipient_participant_id,
+            actor_user_id=actor_user_id,
+        )
+        if exchange.status not in _RESTRICTION_EDITABLE_STATUSES:
+            raise InvalidLifecycleTransitionError(
+                f"exchange {exchange_id!r} is {exchange.status.value!r}; "
+                "restrictions can only be removed while DRAFT or OPEN"
+            )
+        if recipient_participant_id == actor.participant_id:
+            raise InvalidRestrictionError(
+                "a participant cannot restrict themself"
+            )
+        own = {
+            (r.giver_id, r.recipient_id)
+            for r in self._restrictions.list_by_exchange(exchange_id)
+            if r.giver_id == actor.participant_id
+        }
+        if (actor.participant_id, recipient_participant_id) not in own:
+            raise RestrictionNotFoundError(
+                f"no restriction from {actor.participant_id!r} to "
+                f"{recipient_participant_id!r} in exchange {exchange_id!r}"
+            )
+        if self._uow is not None:
+            self._uow.restrictions.delete(
+                exchange_id, actor.participant_id, recipient_participant_id
+            )
+            self._uow.bump_roster_version(exchange_id)
+            self._uow.commit()
+        else:
+            self._restrictions.delete(
+                exchange_id, actor.participant_id, recipient_participant_id
+            )
 
     # -- internals ---------------------------------------------------------------
 

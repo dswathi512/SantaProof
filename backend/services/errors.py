@@ -42,6 +42,10 @@ class InvalidRestrictionError(ServiceError):
     from different exchanges."""
 
 
+class RestrictionNotFoundError(ServiceError):
+    """No matching restriction exists for the actor in this exchange."""
+
+
 class InvalidOrganizerModeError(ServiceError):
     """The organizer participation mode is missing or invalid."""
 

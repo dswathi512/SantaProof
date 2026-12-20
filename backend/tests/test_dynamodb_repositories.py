@@ -287,6 +287,18 @@ def test_restriction_directed_dedupe(repos):
     }
 
 
+def test_restriction_delete(repos):
+    repos.restrictions.add(Restriction(EX1, "p1", "p2"))
+    repos.restrictions.add(Restriction(EX1, "p2", "p1"))
+    repos.restrictions.delete(EX1, "p1", "p2")
+    listed = repos.restrictions.list_by_exchange(EX1)
+    assert [(r.giver_id, r.recipient_id) for r in listed] == [("p2", "p1")]
+    with pytest.raises(NotFoundError):
+        repos.restrictions.delete(EX1, "p1", "p2")
+    with pytest.raises(NotFoundError):
+        repos.restrictions.delete(EX1, "p1", "p9")
+
+
 # --- wishlists -----------------------------------------------------------
 
 
@@ -530,3 +542,21 @@ def test_inmemory_proposals_parity():
         repo.get_pending(EX1)
     repo.create(mk_proposal(attempt=2), expected_attempt=2)
     assert [p.attempt for p in repo.list_history(EX1)] == [1, 2]
+
+
+def test_participant_list_by_user_gsi(repos):
+    """UserIdIndex returns a user's participant records across exchanges
+    without scanning — the joined-exchanges lookup path."""
+    from dataclasses import replace
+
+    repos.participants.add(replace(mk_participant("p1"), user_id="alice"))
+    repos.participants.add(replace(mk_participant("p2"), user_id="alice"))
+    repos.participants.add(
+        replace(mk_participant("p3", exchange_id="ex-2"), user_id="alice")
+    )
+    repos.participants.add(replace(mk_participant("p4"), user_id="bob"))
+    mine = repos.participants.list_by_user("alice")
+    assert {p.participant_id for p in mine} == {"p1", "p2", "p3"}
+    assert {p.exchange_id for p in mine} == {EX1, "ex-2"}
+    assert repos.participants.list_by_user("bob")[0].participant_id == "p4"
+    assert repos.participants.list_by_user("nobody") == ()

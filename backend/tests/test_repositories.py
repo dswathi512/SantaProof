@@ -187,6 +187,22 @@ def test_restriction_duplicate_rejected():
         repo.add(Restriction(EX1, "a", "b"))
 
 
+def test_restriction_delete():
+    repo = InMemoryRestrictionRepository()
+    repo.add(Restriction(EX1, "a", "b"))
+    repo.add(Restriction(EX1, "b", "a"))  # reverse direction survives
+    repo.add(Restriction(EX2, "a", "b"))  # other exchange untouched
+    repo.delete(EX1, "a", "b")
+    assert {(r.giver_id, r.recipient_id) for r in repo.list_by_exchange(EX1)} == {
+        ("b", "a")
+    }
+    assert len(repo.list_by_exchange(EX2)) == 1
+    with pytest.raises(NotFoundError):
+        repo.delete(EX1, "a", "b")
+    with pytest.raises(NotFoundError):
+        repo.delete(EX2, "a", "c")
+
+
 # --- wishlists ---------------------------------------------------------------
 
 

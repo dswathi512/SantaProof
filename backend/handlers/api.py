@@ -42,6 +42,8 @@ from auth import (
 )
 from models import (
     ExchangeStatus,
+    GiftStatus,
+    GiftTransferability,
     OrganizerParticipationMode,
     ParticipantStatus,
 )
@@ -56,13 +58,16 @@ from services import (
     AssignmentService,
     ExchangeNotFoundError,
     ExchangeService,
+    GiftService,
     InvalidOrganizerModeError,
     InvalidRestrictionError,
     InvalidWishlistError,
+    NotificationService,
     ParticipantNotFoundError,
     ParticipantService,
     RecoveryComputationError,
     RecoveryService,
+    RestrictionNotFoundError,
     ServiceError,
     UnauthorizedError,
     UserNotFoundError,
@@ -88,6 +93,8 @@ class ServiceRegistry:
     wishlists: WishlistService
     assignments: AssignmentService
     recovery: RecoveryService
+    gifts: GiftService
+    notifications: NotificationService
 
 
 @dataclass
@@ -164,6 +171,7 @@ def _response(
 _NOT_FOUND_ERRORS = (
     ExchangeNotFoundError,
     ParticipantNotFoundError,
+    RestrictionNotFoundError,
     WishlistNotFoundError,
     UserNotFoundError,
     NotFoundError,
@@ -470,6 +478,13 @@ def _r_list_exchanges(ctx: RequestContext, s: ServiceRegistry) -> Any:
     ]
 
 
+def _r_list_joined_exchanges(ctx: RequestContext, s: ServiceRegistry) -> Any:
+    return [
+        _exchange_view(ex)
+        for ex in s.exchanges.list_joined_exchanges(ctx.actor_user_id)
+    ]
+
+
 def _exchange_view(exchange: Any) -> dict[str, Any]:
     """Exchange-facing serialization: product fields only.
 
@@ -544,19 +559,33 @@ def _r_draw(ctx: RequestContext, s: ServiceRegistry) -> Any:
     )
 
 
-def _participant_view(participant: Any) -> dict[str, Any]:
+def _r_redraw(ctx: RequestContext, s: ServiceRegistry) -> Any:
+    # NOTE: no seed is accepted from the request — service contract.
+    return _exchange_view(
+        s.assignments.run_redraw(
+            ctx.path_params["exchange_id"], actor_user_id=ctx.actor_user_id
+        )
+    )
+
+
+def _participant_view(
+    participant: Any, *, display_name: str | None = None
+) -> dict[str, Any]:
     """Participant-facing serialization: exchange-scoped fields only.
 
     ``user_id`` is a stable internal identifier — it is stripped here so
     roster responses cannot be used to correlate participants across
-    exchanges or with other APIs.
-    """
+    exchanges or with other APIs. ``display_name`` is included only
+    when the caller resolved it (the roster endpoint); it is a
+    recognition label, never an identifier."""
     data = (
         participant.to_dict()
         if hasattr(participant, "to_dict")
         else dict(participant)
     )
     data.pop("user_id", None)
+    if display_name is not None:
+        data["display_name"] = display_name
     return data
 
 
@@ -569,11 +598,16 @@ def _r_join(ctx: RequestContext, s: ServiceRegistry) -> Any:
 
 
 def _r_list_participants(ctx: RequestContext, s: ServiceRegistry) -> Any:
+    exchange_id = ctx.path_params["exchange_id"]
+    participants = s.participants.list_participants(
+        exchange_id, actor_user_id=ctx.actor_user_id
+    )
+    names = s.participants.participant_display_names(
+        exchange_id, actor_user_id=ctx.actor_user_id
+    )
     return [
-        _participant_view(p)
-        for p in s.participants.list_participants(
-            ctx.path_params["exchange_id"], actor_user_id=ctx.actor_user_id
-        )
+        _participant_view(p, display_name=names.get(p.participant_id))
+        for p in participants
     ]
 
 
@@ -613,6 +647,14 @@ def _r_update_participant_status(
     )
 
 
+def _r_get_my_participant(ctx: RequestContext, s: ServiceRegistry) -> Any:
+    return _participant_view(
+        s.participants.get_my_participant(
+            ctx.path_params["exchange_id"], actor_user_id=ctx.actor_user_id
+        )
+    )
+
+
 def _r_add_restriction(ctx: RequestContext, s: ServiceRegistry) -> Any:
     return s.participants.add_restriction(
         ctx.path_params["exchange_id"],
@@ -624,10 +666,27 @@ def _r_add_restriction(ctx: RequestContext, s: ServiceRegistry) -> Any:
     )
 
 
+def _r_delete_restriction(ctx: RequestContext, s: ServiceRegistry) -> Any:
+    s.participants.remove_restriction(
+        ctx.path_params["exchange_id"],
+        actor_user_id=ctx.actor_user_id,
+        recipient_participant_id=ctx.path_params["recipient_participant_id"],
+    )
+    return _NO_CONTENT
+
+
 def _r_list_restrictions(ctx: RequestContext, s: ServiceRegistry) -> Any:
     return s.participants.list_restrictions(
         ctx.path_params["exchange_id"], actor_user_id=ctx.actor_user_id
     )
+
+
+def _r_restrictions_summary(ctx: RequestContext, s: ServiceRegistry) -> Any:
+    return {
+        "has_restrictions": s.participants.has_restrictions(
+            ctx.path_params["exchange_id"], actor_user_id=ctx.actor_user_id
+        )
+    }
 
 
 def _r_put_wishlist(ctx: RequestContext, s: ServiceRegistry) -> Any:
@@ -691,6 +750,85 @@ def _r_retry(ctx: RequestContext, s: ServiceRegistry) -> Any:
     )
 
 
+def _r_recovery_proposal(ctx: RequestContext, s: ServiceRegistry) -> Any:
+    return s.recovery.get_proposal_status(
+        ctx.path_params["exchange_id"], actor_user_id=ctx.actor_user_id
+    )
+
+
+# -- notifications ---------------------------------------------------------------
+
+
+def _r_list_notifications(ctx: RequestContext, s: ServiceRegistry) -> Any:
+    return s.notifications.list_mine(actor_user_id=ctx.actor_user_id)
+
+
+def _r_mark_notification_read(
+    ctx: RequestContext, s: ServiceRegistry
+) -> Any:
+    s.notifications.mark_read(
+        ctx.path_params["notification_id"],
+        actor_user_id=ctx.actor_user_id,
+    )
+    return _NO_CONTENT
+
+
+# -- gift progress -------------------------------------------------------------
+
+
+def _opt_bool(body: dict[str, Any] | None, field: str) -> bool | None:
+    if body is None or field not in body:
+        return None
+    value = body[field]
+    if not isinstance(value, bool):
+        raise _BadRequest(f"{field} must be a boolean")
+    return value
+
+
+def _opt_str_list(body: dict[str, Any] | None, field: str) -> list[str] | None:
+    if body is None or field not in body:
+        return None
+    value = body[field]
+    if not isinstance(value, list) or not all(
+        isinstance(v, str) and v.strip() for v in value
+    ):
+        raise _BadRequest(f"{field} must be a list of non-empty strings")
+    return value
+
+
+def _r_get_gift_progress(ctx: RequestContext, s: ServiceRegistry) -> Any:
+    return s.gifts.get_my_gift_progress(
+        ctx.path_params["exchange_id"], actor_user_id=ctx.actor_user_id
+    )
+
+
+def _r_put_gift_progress(ctx: RequestContext, s: ServiceRegistry) -> Any:
+    body = ctx.body
+    status = _parse_enum(GiftStatus, _require(body, "status"), "status")
+    transferability = None
+    if body is not None and "transferability" in body:
+        transferability = _parse_enum(
+            GiftTransferability,
+            body["transferability"],
+            "transferability",
+        )
+    return s.gifts.update_my_gift_progress(
+        ctx.path_params["exchange_id"],
+        actor_user_id=ctx.actor_user_id,
+        status=status,
+        transferability=transferability,
+        category=_opt_str(body, "category"),
+        compatible_categories=_opt_str_list(body, "compatible_categories"),
+        personalized=_opt_bool(body, "personalized"),
+    )
+
+
+def _r_gift_progress_summary(ctx: RequestContext, s: ServiceRegistry) -> Any:
+    return s.gifts.gift_progress_summary(
+        ctx.path_params["exchange_id"], actor_user_id=ctx.actor_user_id
+    )
+
+
 _NO_CONTENT = object()
 
 
@@ -703,13 +841,21 @@ def _routes() -> list[Route]:
         # exchanges
         Route("POST", ("exchanges",), "actor", _r_create_exchange),
         Route("GET", ("exchanges",), "actor", _r_list_exchanges),
+        Route("GET", ("exchanges", "joined"), "actor", _r_list_joined_exchanges),
         Route("GET", ex, "actor", _r_get_exchange),
         Route("PATCH", ex + ("settings",), "actor", _r_update_settings),
         Route("POST", ex + ("transition",), "actor", _r_transition),
         Route("POST", ex + ("draw",), "actor", _r_draw),
+        Route("POST", ex + ("redraw",), "actor", _r_redraw),
         # participants
         Route("POST", ex + ("join",), "actor", _r_join),
         Route("GET", ex + ("participants",), "actor", _r_list_participants),
+        Route(
+            "GET",
+            ex + ("participants", "me"),
+            "actor",
+            _r_get_my_participant,
+        ),
         Route(
             "GET",
             ex + ("participants", "{participant_id}"),
@@ -731,7 +877,19 @@ def _routes() -> list[Route]:
         Route(
             "POST", ex + ("restrictions",), "actor", _r_add_restriction
         ),
+        Route(
+            "DELETE",
+            ex + ("restrictions", "{recipient_participant_id}"),
+            "actor",
+            _r_delete_restriction,
+        ),
         Route("GET", ex + ("restrictions",), "actor", _r_list_restrictions),
+        Route(
+            "GET",
+            ex + ("restrictions", "summary"),
+            "actor",
+            _r_restrictions_summary,
+        ),
         # wishlists
         Route("PUT", ex + ("wishlist",), "actor", _r_put_wishlist),
         Route("GET", ex + ("wishlist",), "actor", _r_get_wishlist),
@@ -746,9 +904,25 @@ def _routes() -> list[Route]:
         Route(
             "GET", ex + ("my-assignment",), "actor", _r_my_assignment
         ),
+        # gift progress — participant self-service + organizer aggregate
+        Route(
+            "GET", ex + ("gift-progress",), "actor", _r_get_gift_progress
+        ),
+        Route(
+            "PUT", ex + ("gift-progress",), "actor", _r_put_gift_progress
+        ),
+        Route(
+            "GET",
+            ex + ("gift-progress", "summary"),
+            "actor",
+            _r_gift_progress_summary,
+        ),
         # recovery
         Route(
             "POST", ex + ("recovery", "dropout"), "actor", _r_dropout
+        ),
+        Route(
+            "GET", ex + ("recovery", "proposal"), "actor", _r_recovery_proposal
         ),
         Route(
             "POST", ex + ("recovery", "approve"), "actor", _r_approve
@@ -757,6 +931,14 @@ def _routes() -> list[Route]:
             "POST", ex + ("recovery", "reject"), "actor", _r_reject
         ),
         Route("POST", ex + ("recovery", "retry"), "actor", _r_retry),
+        # notifications — actor-scoped only; no organizer read path
+        Route("GET", ("notifications",), "actor", _r_list_notifications),
+        Route(
+            "POST",
+            ("notifications", "{notification_id}", "read"),
+            "actor",
+            _r_mark_notification_read,
+        ),
     ]
 
 
