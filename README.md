@@ -311,95 +311,97 @@ This architecture keeps the backend serverless and separates the frontend, API, 
 
 ---
 
-## 8. Running the Project Locally
-
-The repository includes a local demonstration environment with seeded participants and an in-memory backend state.
-
-> **Important:** The local demo is intended for development and demonstration. It is not a production AWS transaction environment. Its in-memory state is reset when the demo is reset or the server is restarted.
+## 8. Getting Started
 
 ### Prerequisites
 
-- Python 3
-- Node.js and npm
+Ensure the following tools are installed:
+
+- Node.js (LTS)
+- npm
+- Python 3.11+
+- AWS CLI
 - Git
 
-### Step 1: Clone the repository
+### Step 1: Clone the Repository
 
 ```bash
 git clone <YOUR_REPOSITORY_URL>
 cd SantaProof
 ```
 
-### Step 2: Start the backend
+### Step 2: Configure the Frontend
 
-Open a terminal:
-
-```powershell
-cd backend
-```
-
-Enable local demo mode:
-
-```powershell
-$env:SANTAPROOF_DEMO="1"
-$env:CORS_ALLOWED_ORIGINS="http://localhost:5173,http://localhost:5174"
-```
-
-Start the local backend:
-
-```powershell
-python -m scripts.local_demo
-```
-
-The local backend runs at:
-
-```text
-http://localhost:8000
-```
-
-### Step 3: Start the frontend
-
-Open another terminal:
+Navigate to the frontend directory:
 
 ```bash
 cd frontend
 npm install
 ```
 
-Create a `.env.local` file in the frontend directory:
+Create a `.env.local` file inside the `frontend` directory:
 
 ```env
-VITE_API_BASE_URL=http://localhost:8000
-VITE_DEMO_MODE=1
+VITE_AWS_REGION=your-aws-region
+VITE_COGNITO_USER_POOL_ID=your-cognito-user-pool-id
+VITE_COGNITO_CLIENT_ID=your-cognito-app-client-id
+VITE_API_BASE_URL=your-api-gateway-url
+VITE_DEMO_MODE=0
 ```
 
-Start the frontend:
+Replace the values with the configuration from your AWS deployment.
+
+These variables configure:
+
+- **AWS Region:** The region hosting the application resources.
+- **Cognito User Pool ID:** Identifies the authentication user pool.
+- **Cognito Client ID:** Identifies the frontend application client.
+- **API Base URL:** Points the frontend to the deployed API Gateway endpoint.
+- **Demo Mode:** Disabled for the AWS-backed application.
+
+### Step 3: Start the Frontend
+
+Run:
 
 ```bash
 npm run dev
 ```
 
-Open the local URL printed by Vite, typically:
+Vite starts the frontend development server. Open the URL displayed in the terminal, typically:
 
 ```text
 http://localhost:5173
 ```
 
-### Step 4: Explore the demonstration
+### Step 4: Backend and AWS Infrastructure
 
-The local demo provides seeded identities for the organizer and participants.
+SantaProof uses a serverless AWS backend.
 
-Example identities include:
+The backend infrastructure consists of:
 
-- Organizer: Olivia Organizer
-- Participants: Alice, Bob, Charlie, Diana, Ethan, Fiona, George, and Hannah.
+- Amazon API Gateway for HTTP API routing.
+- AWS Lambda for Python backend execution.
+- Amazon DynamoDB for persistent application data.
+- Amazon Cognito for authentication and identity management.
+- AWS KMS for encryption key management.
 
-Use the application's demo identity controls, if enabled, to explore the different participant and organizer experiences.
+The frontend communicates with the deployed backend through API Gateway.
 
-The local demonstration supports testing the exchange workflow, initial draw, participant dropout, and recovery approval flow.
+For independent deployment, configure AWS credentials using the AWS CLI, review the CloudFormation infrastructure templates in the repository, and deploy the required resources to your AWS account. Configure the frontend environment variables using the resulting resource identifiers.
 
----
+### Step 5: Explore SantaProof
 
+Once the frontend is running and connected to the backend, users can explore the application workflows:
+
+- Create and manage Secret Santa exchanges.
+- Join an exchange using its invitation details.
+- Generate secret assignments.
+- Manage private gift restrictions.
+- Add wishlist items and update gift statuses.
+- Handle participant dropouts through purchase-aware recovery.
+- Review and approve recovery proposals as an organizer.
+
+The application enforces participant-level access controls and protects confidential assignment information throughout these workflows.
 ## 9. Testing
 
 Run the backend test suite from the backend directory:
