@@ -366,6 +366,13 @@ Resources:
                 - !Sub ${IdentityLinksTable.Arn}/index/*
                 - !GetAtt NotificationsTable.Arn
                 - !Sub ${NotificationsTable.Arn}/index/*
+            # Recovery-approval transactions submit ConditionCheck
+            # actions against the dropped participant's row —
+            # scoped to ParticipantsTable only.
+            - Effect: Allow
+              Action:
+                - dynamodb:ConditionCheckItem
+              Resource: !GetAtt ParticipantsTable.Arn
         # Envelope cipher needs GenerateDataKey (encrypt) + Decrypt
         # (decrypt) on the SantaProof KMS key only.
         - Version: '2012-10-17'
