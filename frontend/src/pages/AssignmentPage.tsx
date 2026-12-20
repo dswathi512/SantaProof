@@ -8,6 +8,8 @@ import {
   getExchange,
   getMyAssignment,
   getMyGiftProgress,
+  listNotifications,
+  listParticipants,
   putMyGiftProgress,
   requestDropout,
 } from '../api/endpoints';
@@ -34,6 +36,8 @@ import type {
   GiftProgress,
   GiftStatus,
   MyAssignment,
+  Notification,
+  Participant,
   RecoveryStatus,
   Wishlist,
 } from '../types';
@@ -86,19 +90,29 @@ function dropoutErrorMessage(err: unknown): string {
   return 'Something went wrong. Please try again.';
 }
 
-/** Anonymized participant label — the API intentionally exposes only a
- *  participant_id, never a name or user id. */
-function recipientLabel(participantId: string): string {
-  return `Participant ••${participantId.slice(-4).toUpperCase()}`;
+/** Display-name resolution — names come only from authorized
+ *  participant/profile data (the JOINED-accessible roster). Internal
+ *  participant IDs are never shown as a substitute for a name; the
+ *  fallback is a clear label, matching the roster's own convention. */
+function displayNameOf(
+  names: Map<string, string>,
+  participantId: string,
+): string {
+  return names.get(participantId)?.trim() || 'Unnamed participant';
 }
 
 export default function AssignmentPage() {
   const { exchangeId = '' } = useParams();
-  const { getToken } = useAuth();
+  const { getToken, profile } = useAuth();
 
   const [state, setState] = useState<LoadState>('loading');
   const [exchange, setExchange] = useState<Exchange | null>(null);
   const [assignment, setAssignment] = useState<MyAssignment | null>(null);
+  // participant_id -> display_name, resolved via the authorized roster.
+  const [names, setNames] = useState<Map<string, string>>(new Map());
+  // Unread assignment-update notices for this exchange drive the
+  // "assignment has changed" banner — generic text only.
+  const [assignmentUpdated, setAssignmentUpdated] = useState(false);
   const [notDrawn, setNotDrawn] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -132,10 +146,32 @@ export default function AssignmentPage() {
     try {
       const token = await getToken();
       if (!token) throw new ApiError(401, 'unauthenticated');
-      const [ex, mine] = await Promise.all([
+      const [ex, mine, roster, notifs] = await Promise.all([
         getExchange(token, exchangeId),
         getMyAssignment(token, exchangeId),
+        // Roster is authorized for JOINED participants and carries
+        // display_name — the only sanctioned source of other
+        // participants' names.
+        listParticipants(token, exchangeId).catch(() => [] as Participant[]),
+        // Notifications are best-effort — the banner simply won't
+        // appear if the endpoint is unavailable.
+        listNotifications(token).catch(() => [] as Notification[]),
       ]);
+      setNames(
+        new Map(
+          roster
+            .filter((p) => p.display_name?.trim())
+            .map((p) => [p.participant_id, p.display_name as string]),
+        ),
+      );
+      setAssignmentUpdated(
+        notifs.some(
+          (n) =>
+            n.kind === 'assignment_updated' &&
+            n.exchange_id === exchangeId &&
+            !n.read_at,
+        ),
+      );
       setExchange(ex);
       if (mine === null) {
         // No assignment: either the draw hasn't run, or the caller has
@@ -293,6 +329,14 @@ export default function AssignmentPage() {
     (exchange.status === 'closed' || exchange.status === 'completed') &&
     exchange.active_generation != null;
 
+  // The participant's own registered display name — never an internal
+  // ID or email. Falls back to a friendly greeting, not a fake name.
+  const myName = profile?.display_name?.trim() || 'there';
+  const recipientName = displayNameOf(
+    names,
+    assignment.recipient_participant_id,
+  );
+
   return (
     <div className="mx-auto max-w-2xl">
       <div className="flex items-center justify-between gap-4">
@@ -314,6 +358,21 @@ export default function AssignmentPage() {
           </Button>
         )}
       </div>
+
+      <h1 className="mt-4 font-display text-2xl font-semibold text-ivory">
+        Hi, {myName}
+      </h1>
+
+      {/* Assignment changed — generic notice only; never reveals the
+          previous or new recipient. */}
+      {assignmentUpdated && !dropoutResult && (
+        <div className="mt-3 rounded-2xl border border-gold/50 bg-gold/15 px-5 py-3">
+          <p className="font-body text-sm font-bold text-ivory">
+            Your Secret Santa assignment has changed. Please check your
+            updated assignment.
+          </p>
+        </div>
+      )}
 
       {/* Dropout confirmation — inline panel, no API call until confirm */}
       {confirmDropout && (
@@ -397,14 +456,14 @@ export default function AssignmentPage() {
             <Sparkle className="absolute -top-2 left-1/4 h-8 w-8 text-gold" />
             <Sparkle className="absolute top-4 right-1/4 h-6 w-6 text-gold" />
             <p className="font-body text-xs font-extrabold uppercase tracking-[0.25em] text-gold">
-              You&apos;ve got someone special!
+              Your Secret Santa assignment
             </p>
             <h2 className="mt-4 font-display text-5xl font-semibold sm:text-6xl">
-              {recipientLabel(assignment.recipient_participant_id)}
+              {recipientName}
             </h2>
             <p className="mt-4 font-body text-cream/85">
-              Draw generation {assignment.generation} · this stays between you
-              and them.
+              You&apos;re gifting {recipientName} · Draw generation{' '}
+              {assignment.generation} · this stays between you and them.
             </p>
             <div className="mt-8 flex justify-center gap-6">
               <GiftBox className="h-16 w-16 animate-gift-lid" wrap="#174B36" ribbon="#D6A85D" />
@@ -426,7 +485,7 @@ export default function AssignmentPage() {
             Their wishlist
           </h2>
           <p className="mt-1 font-body text-sm text-burgundy-deep/70">
-            Gift ideas {recipientLabel(assignment.recipient_participant_id)}
+            Gift ideas {recipientName}
             {'\u2019'}s shared — visible only because they&apos;re your
             assignment.
           </p>

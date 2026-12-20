@@ -9,7 +9,7 @@ import { Button } from '../components/ui';
  * the exchange management screens under /app.
  */
 export default function AppPage() {
-  const { profile, user, signOut } = useAuth();
+  const { profile, signOut } = useAuth();
   const navigate = useNavigate();
 
   async function onSignOut() {
@@ -32,7 +32,7 @@ export default function AppPage() {
           </Link>
           <div className="flex items-center gap-4">
             <span className="hidden font-body text-sm font-bold text-cream/90 sm:block">
-              {profile?.display_name ?? user?.username}
+              {profile?.display_name?.trim() || 'Your account'}
             </span>
             <Button variant="ghost" onClick={() => void onSignOut()}>
               Sign out

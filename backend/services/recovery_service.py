@@ -58,6 +58,7 @@ from repositories import (
     PendingRecoveryRepository,
     RestrictionRepository,
     UnitOfWork,
+    UserRepository,
     VersionConflictError,
     WishlistRepository,
 )
@@ -65,7 +66,12 @@ from repositories.dynamodb.proposals import proposal_id_for_attempt
 from repositories.dynamodb.unit_of_work import ConsistencyError
 
 from ._authz import require_joined_participant, require_organizer
-from ._notify import announce_assignment_changes
+from ._email import EmailSender
+from ._notify import (
+    announce_assignment_changes,
+    announce_organizer_review,
+    announce_recovery_proposed,
+)
 from .errors import (
     ConcurrentModificationError,
     ExchangeNotFoundError,
@@ -155,6 +161,8 @@ class RecoveryService:
         proposals: PendingRecoveryRepository,
         unit_of_work: UnitOfWork | None = None,
         notifications: NotificationRepository | None = None,
+        users: UserRepository | None = None,
+        email_sender: EmailSender | None = None,
     ) -> None:
         self._exchanges = exchanges
         self._participants = participants
@@ -165,6 +173,8 @@ class RecoveryService:
         self._proposals = proposals
         self._unit_of_work = unit_of_work
         self._notifications = notifications
+        self._users = users
+        self._email_sender = email_sender
 
     # -- participant-facing ----------------------------------------------------
 
@@ -216,10 +226,20 @@ class RecoveryService:
                 exchange_version=exchange.version,
             )
         except _RecoveryFailed as failure:
-            # Dropout stands; old generation stays active.
+            # Dropout stands; old generation stays active. The organizer
+            # must intervene (retry or redraw) — alert them, in-app and
+            # by email where configured. Content stays aggregate-safe.
             self._participants.update_status(
                 exchange_id, participant.participant_id,
                 ParticipantStatus.DROPPED_OUT,
+            )
+            self._notify_organizer_review(
+                exchange=exchange,
+                generation=generation,
+                event_key=(
+                    f"recovery_attention:{exchange_id}:"
+                    f"{participant.participant_id}"
+                ),
             )
             return ParticipantRecoveryOutcome(
                 status=failure.result.status,
@@ -605,6 +625,8 @@ class RecoveryService:
         uow = self._unit_of_work
         if uow is None:
             self._proposals.create(proposal, expected_attempt=attempt)
+            exchange = self._exchanges.get(exchange_id)
+            self._notify_proposal_pending(exchange, proposal)
             return proposal
         try:
             with uow:
@@ -615,6 +637,8 @@ class RecoveryService:
                 f"exchange {exchange_id!r} changed during recovery "
                 "retry; no proposal was persisted"
             ) from exc
+        exchange = self._exchanges.get(exchange_id)
+        self._notify_proposal_pending(exchange, proposal)
         return proposal
 
     def _commit_dropout(
@@ -646,6 +670,7 @@ class RecoveryService:
                 exchange_id, participant_id, ParticipantStatus.DROPPED_OUT
             )
             self._proposals.create(proposal, expected_attempt=attempt)
+            self._notify_proposal_pending(exchange, proposal)
             return proposal.result
         uow = self._unit_of_work
         try:
@@ -664,6 +689,7 @@ class RecoveryService:
                 f"exchange {exchange_id!r} changed during dropout; "
                 "no changes were persisted"
             ) from exc
+        self._notify_proposal_pending(exchange, proposal)
         return proposal.result
 
     def _commit_activation(
@@ -828,6 +854,54 @@ class RecoveryService:
             exchange_id=exchange_id,
             previous_generation=previous_generation,
             new_assignments=new_assignments,
+            users=self._users,
+            sender=self._email_sender,
+        )
+
+    def _notify_proposal_pending(
+        self, exchange: Exchange, proposal: RecoveryProposal
+    ) -> None:
+        """Post-commit alerts for a newly PENDING proposal: remaining
+        JOINED participants learn a recovery is under review (never
+        that a new assignment is ready), and the organizer is asked to
+        act. Content stays aggregate-safe — no mapping, no identities."""
+        if self._notifications is None:
+            return
+        exchange_id = exchange.exchange_id
+        announce_recovery_proposed(
+            notifications=self._notifications,
+            participants=self._participants,
+            exchange_id=exchange_id,
+            generation=exchange.active_generation or proposal.base_generation,
+            proposal_key=proposal.proposal_id,
+            users=self._users,
+            sender=self._email_sender,
+        )
+        announce_organizer_review(
+            notifications=self._notifications,
+            organizer_user_id=exchange.organizer_id,
+            exchange_id=exchange_id,
+            generation=exchange.active_generation or proposal.base_generation,
+            event_key=f"organizer_review:{proposal.proposal_id}",
+            users=self._users,
+            sender=self._email_sender,
+        )
+
+    def _notify_organizer_review(
+        self, exchange: Exchange, *, generation: int, event_key: str
+    ) -> None:
+        """Alert the organizer that recovery needs their intervention
+        (e.g. no valid plan after a dropout)."""
+        if self._notifications is None:
+            return
+        announce_organizer_review(
+            notifications=self._notifications,
+            organizer_user_id=exchange.organizer_id,
+            exchange_id=exchange.exchange_id,
+            generation=generation,
+            event_key=event_key,
+            users=self._users,
+            sender=self._email_sender,
         )
 
     def _require_exchange(self, exchange_id: str) -> Exchange:

@@ -101,8 +101,14 @@ export default function DashboardPage() {
 
   function notificationText(n: Notification): string {
     switch (n.kind) {
+      case 'draw_complete':
+        return 'Your Secret Santa draw is complete. Your assignment is ready!';
       case 'assignment_updated':
-        return 'Your Secret Santa assignment has been updated.';
+        return 'Your Secret Santa assignment has changed. Please check your updated assignment.';
+      case 'recovery_proposed':
+        return 'A recovery is in progress for this exchange — your assignment may be updated once it is approved.';
+      case 'organizer_review':
+        return 'A recovery request needs your review. Open your exchange to review the proposal and take action.';
       default:
         return 'You have a new notification.';
     }
@@ -218,10 +224,20 @@ export default function DashboardPage() {
           <ul className="mt-3 space-y-2">
             {notifications.map((n) => {
               const name = exchangeName(n.exchange_id);
+              // Draw/assignment alerts deep-link to the reveal screen
+              // so the participant lands on their own assignment;
+              // everything else goes to the exchange.
+              const to =
+                n.kind === 'draw_complete' ||
+                n.kind === 'assignment_updated'
+                  ? `/app/exchanges/${encodeURIComponent(n.exchange_id)}/reveal`
+                  : n.kind === 'organizer_review'
+                    ? `/app/exchanges/${encodeURIComponent(n.exchange_id)}/recovery`
+                    : `/app/exchanges/${encodeURIComponent(n.exchange_id)}`;
               return (
                 <li key={n.notification_id}>
                   <Link
-                    to={`/app/exchanges/${encodeURIComponent(n.exchange_id)}`}
+                    to={to}
                     onClick={() => void onMarkRead(n)}
                     className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-3 font-body text-sm shadow-card transition-colors ${
                       n.read_at

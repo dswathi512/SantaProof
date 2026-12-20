@@ -53,11 +53,18 @@ from services import (
     UserService,
     WishlistService,
 )
+from services._email import SesEmailSender
 
 
 def _service_registry(
-    repos: dict[str, Any], unit_of_work: Any = None
+    repos: dict[str, Any],
+    unit_of_work: Any = None,
+    email_sender: Any = None,
 ) -> ServiceRegistry:
+    # Email is opt-in via SANTAPROOF_EMAIL_FROM; when unset, in-app
+    # notifications are the only channel.
+    if email_sender is None:
+        email_sender = SesEmailSender.from_env()
     assignments = AssignmentService(
         exchanges=repos["exchanges"],
         participants=repos["participants"],
@@ -67,6 +74,8 @@ def _service_registry(
         wishlists=repos["wishlists"],
         proposals=repos.get("proposals"),
         notifications=repos.get("notifications"),
+        users=repos["users"],
+        email_sender=email_sender,
     )
     return ServiceRegistry(
         users=UserService(
@@ -108,6 +117,8 @@ def _service_registry(
             proposals=repos["proposals"],
             unit_of_work=unit_of_work,
             notifications=repos.get("notifications"),
+            users=repos["users"],
+            email_sender=email_sender,
         ),
         notifications=NotificationService(
             notifications=repos["notifications"]

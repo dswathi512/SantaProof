@@ -195,7 +195,7 @@ describe('DashboardPage', () => {
     ]);
     renderPage();
     const link = await screen.findByRole('link', {
-      name: /your secret santa assignment has been updated/i,
+      name: /your secret santa assignment has changed/i,
     });
     // Generic text only — no recipient, giver or diagnostic details.
     expect(link).toHaveTextContent('Family Christmas');

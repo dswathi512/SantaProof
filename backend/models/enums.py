@@ -87,3 +87,6 @@ class NotificationKind(StrEnum):
     """
 
     ASSIGNMENT_UPDATED = "assignment_updated"
+    DRAW_COMPLETE = "draw_complete"
+    RECOVERY_PROPOSED = "recovery_proposed"
+    ORGANIZER_REVIEW = "organizer_review"

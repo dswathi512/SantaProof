@@ -22,6 +22,8 @@ const endpoints = vi.hoisted(() => ({
   getMyGiftProgress: vi.fn(),
   putMyGiftProgress: vi.fn(),
   requestDropout: vi.fn(),
+  listParticipants: vi.fn(),
+  listNotifications: vi.fn(),
 }));
 
 vi.mock('../auth/cognito', () => cognito);
@@ -34,6 +36,7 @@ import type {
   DropoutOutcome,
   Exchange,
   MyAssignment,
+  Participant,
   Wishlist,
 } from '../types';
 
@@ -65,6 +68,24 @@ const ASSIGNMENT: MyAssignment = {
   generation: 1,
   recipient_participant_id: 'prt-recipient99',
 };
+
+// Authorized roster — display names only, no user ids.
+const ROSTER: Participant[] = [
+  {
+    participant_id: 'prt-me',
+    exchange_id: 'ex-abc123',
+    participation_status: 'joined',
+    joined_at: '2025-11-02T00:00:00Z',
+    display_name: 'Alice',
+  },
+  {
+    participant_id: 'prt-recipient99',
+    exchange_id: 'ex-abc123',
+    participation_status: 'joined',
+    joined_at: '2025-11-03T00:00:00Z',
+    display_name: 'Bob',
+  },
+];
 
 const RECIPIENT_WISHLIST: Wishlist = {
   wishlist_id: 'wl-9',
@@ -112,6 +133,8 @@ beforeEach(() => {
   cognito.getAccessToken.mockResolvedValue('tok');
   endpoints.getMe.mockResolvedValue(profile);
   endpoints.getMyGiftProgress.mockResolvedValue(null);
+  endpoints.listParticipants.mockResolvedValue(ROSTER);
+  endpoints.listNotifications.mockResolvedValue([]);
   endpoints.putMyGiftProgress.mockImplementation(
     async (_t: string, _e: string, input: { status: string }) => ({
       exchange_id: 'ex-abc123',
@@ -155,7 +178,7 @@ describe('AssignmentPage', () => {
     ).toBeInTheDocument();
   });
 
-  it('reveals the recipient and fetches only the authorized wishlist', async () => {
+  it('reveals the recipient by display name and fetches only the authorized wishlist', async () => {
     endpoints.getExchange.mockResolvedValue(CLOSED_EXCHANGE);
     endpoints.getMyAssignment.mockResolvedValue(ASSIGNMENT);
     endpoints.getAssignedWishlist.mockResolvedValue(RECIPIENT_WISHLIST);
@@ -164,19 +187,27 @@ describe('AssignmentPage', () => {
     expect(
       await screen.findByText(/your christmas surprise is ready/i),
     ).toBeInTheDocument();
-    // Recipient is anonymized — participant id suffix only.
+    // The logged-in participant is greeted by their own display name.
+    expect(screen.getByText('Hi, Alice')).toBeInTheDocument();
+    // No masked participant ID is ever shown when a name exists.
+    expect(screen.queryByText(/Participant ••/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/recipient99/i)).not.toBeInTheDocument();
 
     fireEvent.click(
       screen.getByRole('button', { name: /reveal my recipient/i }),
     );
 
+    // Recipient shown by real display name — never the internal id.
     expect(
-      await screen.findByText(/you've got someone special/i),
+      await screen.findByText(/your secret santa assignment/i),
     ).toBeInTheDocument();
-    expect(
-      screen.getAllByText(/Participant ••NT99/).length,
-    ).toBeGreaterThan(0);
+    expect(screen.getAllByText('Bob').length).toBeGreaterThan(0);
+    expect(screen.getByText(/you.re gifting bob/i)).toBeInTheDocument();
+    expect(screen.getByText(/draw generation 1/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Participant ••/i)).not.toBeInTheDocument();
+    // Own name and recipient name are never swapped.
+    expect(screen.getByText('Hi, Alice')).toBeInTheDocument();
+    expect(screen.queryByText(/you.re gifting alice/i)).not.toBeInTheDocument();
     // Assigned wishlist fetched via the authorized endpoint only.
     await waitFor(() =>
       expect(endpoints.getAssignedWishlist).toHaveBeenCalledWith(
@@ -187,6 +218,87 @@ describe('AssignmentPage', () => {
     expect(await screen.findByText('Board game')).toBeInTheDocument();
     // Privacy copy present.
     expect(screen.getByText(/private to you/i)).toBeInTheDocument();
+  });
+
+  it('falls back to a clear label when the recipient has no display name', async () => {
+    endpoints.getExchange.mockResolvedValue(CLOSED_EXCHANGE);
+    endpoints.getMyAssignment.mockResolvedValue(ASSIGNMENT);
+    endpoints.getAssignedWishlist.mockResolvedValue(null);
+    endpoints.listParticipants.mockResolvedValue([
+      { ...ROSTER[0] },
+      { ...ROSTER[1], display_name: null },
+    ]);
+    renderPage();
+    fireEvent.click(
+      await screen.findByRole('button', { name: /reveal my recipient/i }),
+    );
+    expect(
+      await screen.findAllByText('Unnamed participant'),
+    ).not.toHaveLength(0);
+    expect(screen.queryByText(/Participant ••/i)).not.toBeInTheDocument();
+  });
+
+  it('greets with a friendly fallback when the profile has no display name', async () => {
+    endpoints.getMe.mockResolvedValue({ ...profile, display_name: '' });
+    endpoints.getExchange.mockResolvedValue(CLOSED_EXCHANGE);
+    endpoints.getMyAssignment.mockResolvedValue(ASSIGNMENT);
+    renderPage();
+    expect(await screen.findByText('Hi, there')).toBeInTheDocument();
+    expect(screen.queryByText(/prt-|@b\.c/i)).not.toBeInTheDocument();
+  });
+
+  it('shows the assignment-changed banner only for an unread update notice', async () => {
+    endpoints.getExchange.mockResolvedValue(CLOSED_EXCHANGE);
+    endpoints.getMyAssignment.mockResolvedValue(ASSIGNMENT);
+    endpoints.listNotifications.mockResolvedValue([
+      {
+        notification_id: 'ntf-1',
+        user_id: 'usr-1',
+        exchange_id: 'ex-abc123',
+        kind: 'assignment_updated',
+        generation: 2,
+        created_at: '2025-12-01T00:00:00Z',
+        read_at: null,
+      },
+    ]);
+    renderPage();
+    expect(
+      await screen.findByText(
+        /your secret santa assignment has changed/i,
+      ),
+    ).toBeInTheDocument();
+    // Generic text — no recipient identity is disclosed.
+    expect(screen.queryByText(/bob/i)).not.toBeInTheDocument();
+  });
+
+  it('hides the changed banner once the notice is read or absent', async () => {
+    endpoints.getExchange.mockResolvedValue(CLOSED_EXCHANGE);
+    endpoints.getMyAssignment.mockResolvedValue(ASSIGNMENT);
+    endpoints.listNotifications.mockResolvedValue([
+      {
+        notification_id: 'ntf-1',
+        user_id: 'usr-1',
+        exchange_id: 'ex-abc123',
+        kind: 'assignment_updated',
+        generation: 2,
+        created_at: '2025-12-01T00:00:00Z',
+        read_at: '2025-12-02T00:00:00Z',
+      },
+      {
+        notification_id: 'ntf-2',
+        user_id: 'usr-1',
+        exchange_id: 'ex-other',
+        kind: 'assignment_updated',
+        generation: 2,
+        created_at: '2025-12-01T00:00:00Z',
+        read_at: null,
+      },
+    ]);
+    renderPage();
+    await screen.findByText(/your christmas surprise is ready/i);
+    expect(
+      screen.queryByText(/assignment has changed/i),
+    ).not.toBeInTheDocument();
   });
 
   it('re-fetches the assignment on revisit (no client-side storage)', async () => {

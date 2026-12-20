@@ -45,12 +45,14 @@ from repositories import (
     PendingRecoveryRepository,
     RestrictionRepository,
     UnitOfWork,
+    UserRepository,
     VersionConflictError,
     WishlistRepository,
 )
 
 from ._authz import require_joined_participant, require_organizer
-from ._notify import announce_assignment_changes
+from ._email import EmailSender
+from ._notify import announce_assignment_changes, announce_draw_complete
 from .errors import (
     AssignmentsUnavailableError,
     ConcurrentModificationError,
@@ -90,6 +92,8 @@ class AssignmentService:
         unit_of_work: UnitOfWork | None = None,
         proposals: PendingRecoveryRepository | None = None,
         notifications: NotificationRepository | None = None,
+        users: UserRepository | None = None,
+        email_sender: EmailSender | None = None,
     ) -> None:
         self._exchanges = exchanges
         self._participants = participants
@@ -99,6 +103,8 @@ class AssignmentService:
         self._uow = unit_of_work
         self._proposals = proposals
         self._notifications = notifications
+        self._users = users
+        self._email_sender = email_sender
 
     # -- organizer: initial draw ----------------------------------------------
 
@@ -210,6 +216,15 @@ class AssignmentService:
                     "orphaned and require reconciliation before any retry"
                 )
             ) from exc
+        if self._notifications is not None:
+            announce_draw_complete(
+                notifications=self._notifications,
+                participants=self._participants,
+                exchange_id=exchange_id,
+                generation=generation,
+                users=self._users,
+                sender=self._email_sender,
+            )
         return updated
 
     # -- organizer: manual full redraw -----------------------------------------
@@ -328,6 +343,8 @@ class AssignmentService:
                 exchange_id=exchange_id,
                 previous_generation=previous_generation,
                 new_assignments=tuple(produced),
+                users=self._users,
+                sender=self._email_sender,
             )
         return updated
 

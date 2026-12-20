@@ -178,7 +178,11 @@ export interface DropoutOutcome {
   generation: number;
 }
 
-export type NotificationKind = 'assignment_updated';
+export type NotificationKind =
+  | 'assignment_updated'
+  | 'draw_complete'
+  | 'recovery_proposed'
+  | 'organizer_review';
 
 /** In-app notification — generic participant-safe content only.
  *  Never contains assignment mappings, recipients or diagnostics. */

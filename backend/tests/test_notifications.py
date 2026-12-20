@@ -231,6 +231,20 @@ def test_announce_missing_previous_generation_is_quiet():
 # --- service-level integration --------------------------------------------------
 
 
+class _FakeEmailSender:
+    """Records sends; can be told to fail to prove email outages never
+    break in-app delivery or activation."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.sent: list[dict] = []
+        self.fail = fail
+
+    def send(self, *, to: str, subject: str, body: str) -> None:
+        if self.fail:
+            raise RuntimeError("SES unavailable")
+        self.sent.append({"to": to, "subject": subject, "body": body})
+
+
 @pytest.fixture
 def env():
     users = InMemoryUserRepository()
@@ -242,6 +256,7 @@ def env():
     gifts = InMemoryGiftProgressRepository()
     proposals = InMemoryPendingRecoveryRepository()
     notifications = InMemoryNotificationRepository()
+    email_sender = _FakeEmailSender()
     for uid in ("org", "alice", "bob", "carol", "dave", "erin", "frank"):
         users.add(User(uid, f"{uid}@example.com", uid.title(), NOW))
     uow = InMemoryUnitOfWork(
@@ -271,6 +286,8 @@ def env():
         unit_of_work=uow,
         proposals=proposals,
         notifications=notifications,
+        users=users,
+        email_sender=email_sender,
     )
     recovery_service = RecoveryService(
         exchanges=exchanges,
@@ -282,8 +299,11 @@ def env():
         proposals=proposals,
         unit_of_work=uow,
         notifications=notifications,
+        users=users,
+        email_sender=email_sender,
     )
     return {
+        "email_sender": email_sender,
         "users": users,
         "exchanges": exchanges,
         "participants": participants,
@@ -360,6 +380,14 @@ def _expected_changed_users(env, ex, old_gen, new_gen):
     }
 
 
+def _alerts(env, uid, kind=None):
+    """Notifications of ``kind`` (or all) for a user."""
+    items = env["notification_service"].list_mine(actor_user_id=uid)
+    if kind is not None:
+        items = [n for n in items if n.kind is kind]
+    return items
+
+
 def test_auto_activation_notifies_exactly_changed_participants(env):
     ex = drawn(env)
     env["recovery_service"].request_dropout(
@@ -370,22 +398,19 @@ def test_auto_activation_notifies_exactly_changed_participants(env):
     expected = _expected_changed_users(env, ex, 1, 2)
     assert expected  # sanity: the draw actually changed someone
     for uid in ("alice", "bob", "dave", "erin", "frank"):
-        items = env["notification_service"].list_mine(actor_user_id=uid)
+        items = _alerts(env, uid, NotificationKind.ASSIGNMENT_UPDATED)
         if uid in expected:
             assert len(items) == 1, uid
             n = items[0]
-            assert n.kind is NotificationKind.ASSIGNMENT_UPDATED
             assert n.exchange_id == ex.exchange_id
             assert n.generation == 2
             # No recipient/dropped-participant/diagnostic leakage.
             blob = str(n.to_dict())
             assert pid(env, ex, "carol") not in blob
         else:
-            assert items == (), uid
+            assert items == [], uid
     # The dropped participant gets NO assignment-change alert.
-    assert env["notification_service"].list_mine(
-        actor_user_id="carol"
-    ) == ()
+    assert _alerts(env, "carol", NotificationKind.ASSIGNMENT_UPDATED) == []
 
 
 def test_pending_approval_sends_no_alerts_until_approve(env):
@@ -406,21 +431,24 @@ def test_pending_approval_sends_no_alerts_until_approve(env):
         ex.exchange_id, actor_user_id="carol"
     )
     assert result.status is RecoveryStatus.REQUIRES_APPROVAL
-    # Nothing activated -> nothing notified.
+    # Pending proposal: participants get a PROPOSED notice (never an
+    # assignment-change alert) and the organizer gets a review alert.
     for uid in ("alice", "bob"):
-        assert env["notification_service"].list_mine(
-            actor_user_id=uid
-        ) == ()
+        assert _alerts(env, uid, NotificationKind.ASSIGNMENT_UPDATED) == []
+        proposed = _alerts(env, uid, NotificationKind.RECOVERY_PROPOSED)
+        assert len(proposed) == 1
+        assert proposed[0].exchange_id == ex.exchange_id
+    org_alerts = _alerts(env, "org", NotificationKind.ORGANIZER_REVIEW)
+    assert len(org_alerts) == 1
+    # Nothing activated -> no assignment-change alerts yet.
     env["recovery_service"].approve_recovery(
         ex.exchange_id, actor_user_id="org"
     )
     expected = _expected_changed_users(env, ex, 1, 2)
     for uid in ("alice", "bob"):
-        items = env["notification_service"].list_mine(actor_user_id=uid)
+        items = _alerts(env, uid, NotificationKind.ASSIGNMENT_UPDATED)
         assert len(items) == (1 if uid in expected else 0), uid
-    assert env["notification_service"].list_mine(
-        actor_user_id="carol"
-    ) == ()
+    assert _alerts(env, "carol", NotificationKind.ASSIGNMENT_UPDATED) == []
 
 
 def test_rejection_sends_no_alerts_and_keeps_reads_blocked(env):
@@ -442,9 +470,7 @@ def test_rejection_sends_no_alerts_and_keeps_reads_blocked(env):
         ex.exchange_id, actor_user_id="org"
     )
     for uid in ("alice", "bob", "carol"):
-        assert env["notification_service"].list_mine(
-            actor_user_id=uid
-        ) == ()
+        assert _alerts(env, uid, NotificationKind.ASSIGNMENT_UPDATED) == []
     # Old generation stored but still inconsistent -> reads blocked.
     with pytest.raises(AssignmentsUnavailableError):
         env["assignment_service"].get_my_assignment(
@@ -492,7 +518,7 @@ def test_retry_activation_notifies_for_new_generation(env):
     assert gen == 2
     expected = _expected_changed_users(env, ex, 1, gen)
     for uid in ("alice", "bob"):
-        items = env["notification_service"].list_mine(actor_user_id=uid)
+        items = _alerts(env, uid, NotificationKind.ASSIGNMENT_UPDATED)
         assert len(items) == (1 if uid in expected else 0), uid
         for n in items:
             assert n.generation == gen
@@ -594,7 +620,7 @@ def test_redraw_notifies_changed_participants(env):
     assert gen == 2
     expected = _expected_changed_users(env, ex, 1, 2)
     for uid in ("alice", "bob", "carol", "dave", "erin", "frank"):
-        items = env["notification_service"].list_mine(actor_user_id=uid)
+        items = _alerts(env, uid, NotificationKind.ASSIGNMENT_UPDATED)
         assert len(items) == (1 if uid in expected else 0), uid
 
 
@@ -627,3 +653,206 @@ def test_notification_service_scopes_to_actor(env):
 
     with pytest.raises(NF):
         svc.mark_read("n-1", actor_user_id="bob")
+
+
+# --- draw-complete, proposal and organizer alerts -----------------------------
+
+
+def test_draw_complete_notifies_every_joined_participant_once(env):
+    ex = drawn(env)
+    for uid in ("alice", "bob", "carol", "dave", "erin", "frank"):
+        items = _alerts(env, uid, NotificationKind.DRAW_COMPLETE)
+        assert len(items) == 1, uid
+        n = items[0]
+        assert n.exchange_id == ex.exchange_id
+        assert n.generation == 1
+        # Generic content — no mapping, names or diagnostics.
+        blob = str(n.to_dict())
+        for p in env["participants"].list_by_exchange(ex.exchange_id):
+            assert p.participant_id not in blob
+    # Organizer (not a participant) gets no draw-complete alert.
+    assert _alerts(env, "org", NotificationKind.DRAW_COMPLETE) == []
+    # Exactly one draw-complete email per participant.
+    draw_emails = [
+        m for m in env["email_sender"].sent
+        if "draw is complete" in m["subject"].lower()
+    ]
+    assert len(draw_emails) == 6
+    assert {m["to"] for m in draw_emails} == {
+        f"{u}@example.com" for u in
+        ("alice", "bob", "carol", "dave", "erin", "frank")
+    }
+
+
+def test_proposal_pending_alerts_participants_and_organizer(env):
+    from models import GiftProgress
+
+    ex = drawn(env, users=("alice", "bob", "carol"))
+    env["email_sender"].sent.clear()
+    env["gifts"].save(
+        GiftProgress(
+            exchange_id=ex.exchange_id,
+            giver_id=pid(env, ex, "alice"),
+            status=GiftStatus.PURCHASED,
+            personalized=True,
+        )
+    )
+    env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    # Participants: proposed notice only — never an assignment change.
+    for uid in ("alice", "bob"):
+        assert _alerts(env, uid, NotificationKind.ASSIGNMENT_UPDATED) == []
+        proposed = _alerts(env, uid, NotificationKind.RECOVERY_PROPOSED)
+        assert len(proposed) == 1
+    # Dropped participant: no proposed notice, no assignment alert.
+    assert _alerts(env, "carol", NotificationKind.RECOVERY_PROPOSED) == []
+    assert _alerts(env, "carol", NotificationKind.ASSIGNMENT_UPDATED) == []
+    # Organizer: review alert, aggregate-safe payload.
+    org = _alerts(env, "org", NotificationKind.ORGANIZER_REVIEW)
+    assert len(org) == 1
+    blob = str(org[0].to_dict())
+    assert "alice" not in blob and "bob" not in blob
+    # Emails went out for the new events.
+    subjects = {m["subject"] for m in env["email_sender"].sent}
+    assert any("recovery" in s.lower() for s in subjects)
+
+
+def test_failed_recovery_alerts_organizer_without_assignment_alerts(env):
+    # Infeasible post-dropout matching -> NO_VALID_PLAN; organizer must
+    # intervene. Built manually so restrictions precede the draw.
+    ex = env["exchange_service"].create_exchange(
+        organizer_id="org", name="Y", budget_amount=10.0, currency="USD",
+        exchange_date=FUTURE,
+        organizer_mode=OrganizerParticipationMode.ORGANIZER_ONLY,
+        exchange_id="ex-infeasible", created_at=NOW,
+    )
+    env["exchange_service"].transition_status(
+        ex.exchange_id, actor_user_id="org", target=ExchangeStatus.OPEN
+    )
+    pa = env["participant_service"].join_exchange(
+        ex.exchange_id, user_id="alice"
+    )
+    pb = env["participant_service"].join_exchange(
+        ex.exchange_id, user_id="bob"
+    )
+    env["participant_service"].join_exchange(
+        ex.exchange_id, user_id="carol"
+    )
+    env["participant_service"].join_exchange(
+        ex.exchange_id, user_id="dave"
+    )
+    from models import Restriction
+
+    # Mutual alice<->bob bans make every post-dropout derangement
+    # infeasible while gen-1 stays valid.
+    env["restrictions"].add(
+        Restriction(
+            exchange_id=ex.exchange_id,
+            giver_id=pa.participant_id,
+            recipient_id=pb.participant_id,
+        )
+    )
+    env["restrictions"].add(
+        Restriction(
+            exchange_id=ex.exchange_id,
+            giver_id=pb.participant_id,
+            recipient_id=pa.participant_id,
+        )
+    )
+    env["assignment_service"].run_initial_draw(
+        ex.exchange_id, actor_user_id="org", seed=1
+    )
+    result = env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="dave"
+    )
+    assert result.status is RecoveryStatus.NO_VALID_PLAN
+    # Organizer alerted once; nobody gets an assignment-change alert.
+    assert len(_alerts(env, "org", NotificationKind.ORGANIZER_REVIEW)) == 1
+    for uid in ("alice", "bob", "carol", "dave"):
+        assert _alerts(env, uid, NotificationKind.ASSIGNMENT_UPDATED) == []
+
+
+def test_email_failure_never_breaks_in_app_delivery_or_activation(env):
+    env["email_sender"].fail = True
+    ex = drawn(env)
+    # Draw activation succeeded despite every email failing.
+    assert env["exchanges"].get(ex.exchange_id).active_generation == 1
+    for uid in ("alice", "bob", "carol", "dave", "erin", "frank"):
+        assert len(_alerts(env, uid, NotificationKind.DRAW_COMPLETE)) == 1
+    # Recovery activation also unaffected (approve if the plan
+    # legitimately requires organizer approval).
+    result = env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    if result.status is RecoveryStatus.REQUIRES_APPROVAL:
+        env["recovery_service"].approve_recovery(
+            ex.exchange_id, actor_user_id="org"
+        )
+    gen = env["exchanges"].get(ex.exchange_id).active_generation
+    assert gen == 2
+    expected = _expected_changed_users(env, ex, 1, 2)
+    for uid in ("alice", "bob", "dave", "erin", "frank"):
+        items = _alerts(env, uid, NotificationKind.ASSIGNMENT_UPDATED)
+        assert len(items) == (1 if uid in expected else 0)
+
+
+def test_activation_without_prior_view_still_notifies(env):
+    """'Seeing' an old assignment cannot suppress the update alert —
+    eligibility is generation-diff based, not read-state based."""
+    ex = drawn(env, users=("alice", "bob", "carol"))
+    # Participant 'reads' their gen-1 assignment before dropout.
+    mine = env["assignment_service"].get_my_assignment(
+        ex.exchange_id, actor_user_id="alice"
+    )
+    assert mine is not None and mine.generation == 1
+    env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    gen = env["exchanges"].get(ex.exchange_id).active_generation
+    expected = _expected_changed_users(env, ex, 1, gen)
+    for uid in ("alice", "bob"):
+        items = _alerts(env, uid, NotificationKind.ASSIGNMENT_UPDATED)
+        assert len(items) == (1 if uid in expected else 0)
+
+
+def test_notification_kinds_are_distinct_events(env):
+    """draw_complete / recovery_proposed / assignment_updated are
+    separate kinds — a proposed recovery never impersonates an
+    activated draw."""
+    from models import GiftProgress
+
+    ex = drawn(env, users=("alice", "bob", "carol"))
+    env["gifts"].save(
+        GiftProgress(
+            exchange_id=ex.exchange_id,
+            giver_id=pid(env, ex, "alice"),
+            status=GiftStatus.PURCHASED,
+            personalized=True,
+        )
+    )
+    env["recovery_service"].request_dropout(
+        ex.exchange_id, actor_user_id="carol"
+    )
+    for uid in ("alice", "bob"):
+        kinds = {
+            n.kind
+            for n in env["notification_service"].list_mine(
+                actor_user_id=uid
+            )
+        }
+        assert NotificationKind.DRAW_COMPLETE in kinds
+        assert NotificationKind.RECOVERY_PROPOSED in kinds
+        assert NotificationKind.ASSIGNMENT_UPDATED not in kinds
+    env["recovery_service"].approve_recovery(
+        ex.exchange_id, actor_user_id="org"
+    )
+    for uid in ("alice", "bob"):
+        kinds = {
+            n.kind
+            for n in env["notification_service"].list_mine(
+                actor_user_id=uid
+            )
+        }
+        # After activation the update alert arrives as its own kind.
+        assert NotificationKind.RECOVERY_PROPOSED in kinds
